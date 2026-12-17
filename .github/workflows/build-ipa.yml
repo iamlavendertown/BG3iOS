@@ -1,0 +1,36 @@
+name: Build patched BG3iOS IPA
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - name: Check out the verified PR 2 patch
+        uses: actions/checkout@v4
+        with:
+          ref: e4f1a7f28f9c3aa4a007a8181c38a93907324da5
+          persist-credentials: false
+      - name: Check toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! command -v xcodegen; then brew install xcodegen; fi
+      - name: Build IPA using upstream script
+        run: sh tools/make_ipa.sh
+      - name: Verify IPA
+        run: |
+          test -s build/BG3iOS.ipa
+          unzip -tq build/BG3iOS.ipa
+          shasum -a 256 build/BG3iOS.ipa
+      - name: Upload patched IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: BG3iOS-patched-IPA
+          path: build/BG3iOS.ipa
+          if-no-files-found: error
+          retention-days: 7
