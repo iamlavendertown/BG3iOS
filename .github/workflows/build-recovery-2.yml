@@ -1,0 +1,308 @@
+name: Build BG3iOS Recovery 2 IPA
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build-recovery-2.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - name: Check out original iOS 27.2 signing fix
+        uses: actions/checkout@v4
+        with:
+          ref: e4f1a7f28f9c3aa4a007a8181c38a93907324da5
+          persist-credentials: false
+      - name: Apply recovery patch
+        run: |
+          cat > /tmp/bg3-recovery.patch <<'RECOVERY_PATCH'
+          diff --git a/lab/Sources/MacportLab/HomeView.swift b/lab/Sources/MacportLab/HomeView.swift
+          index f1aa2ef..609368f 100644
+          --- a/lab/Sources/MacportLab/HomeView.swift
+          +++ b/lab/Sources/MacportLab/HomeView.swift
+          @@ -229,7 +229,17 @@ struct HomeView: View {
+                   }
+                   switch steam.owned {
+                   case nil:
+          -            HStack { ProgressView(); Text("Checking your Steam library…").foregroundStyle(.secondary) }
+          +            if let error = steam.libraryError {
+          +                Text(error).foregroundStyle(.orange)
+          +                Button("Retry Steam Library") { Task { await steam.refreshLibrary() } }
+          +                    .disabled(steam.libraryChecking)
+          +            } else {
+          +                HStack { ProgressView(); Text("Checking your Steam library…").foregroundStyle(.secondary) }
+          +                if steam.librarySlow {
+          +                    Text("Steam is taking longer than expected. See steam.log in Files → On My iPhone → BG3iOS.")
+          +                        .foregroundStyle(.orange)
+          +                }
+          +            }
+                   case false?:
+                       Label("Baldur's Gate 3 is not in this Steam library. A Steam license is required to play.",
+                             systemImage: "xmark.octagon").foregroundStyle(.red)
+          diff --git a/lab/Sources/MacportLab/SteamCenter.swift b/lab/Sources/MacportLab/SteamCenter.swift
+          index f893b63..fd8f9f1 100644
+          --- a/lab/Sources/MacportLab/SteamCenter.swift
+          +++ b/lab/Sources/MacportLab/SteamCenter.swift
+          @@ -32,6 +32,9 @@ final class SteamCenter: ObservableObject {
+               @Published var account: SteamService.AccountState = .unknown
+               @Published var persona: String?
+               @Published var owned: Bool?
+          +    @Published var libraryError: String?
+          +    @Published var libraryChecking = false
+          +    @Published var librarySlow = false
+               @Published var game: GameState = .unknown
+               @Published var busy: String?          // что сейчас делается (скачивание, проверка, подготовка)
+               @Published var progress: Double?      // 0…1
+          @@ -75,7 +78,42 @@ final class SteamCenter: ObservableObject {
+                   for folder in [layout.gamesRoot, layout.stagingRoot] { Self.excludeFromBackup(folder) }
+                   let file = SteamLogFile(url: documents.appendingPathComponent("steam.log"))
+                   log = Logger(verbose: false) { file.write($0) }
+          -        let session = SteamSession(store: KeychainSecretStore(service: "com.redpax.macport.steam"), log: log)
+          +        // Recovery: reset only Steam credentials and library metadata before constructing the client.
+          +        let recoveryStore = KeychainSecretStore(service: "com.redpax.macport.steam.recovery1")
+          +        let recoveryKey = "MacportSteamRecovery1Completed"
+          +        if !UserDefaults.standard.bool(forKey: recoveryKey) {
+          +            log.info("recovery", "Starting one-time Steam reset")
+          +            let oldStore = KeychainSecretStore(service: "com.redpax.macport.steam")
+          +            var recoveryStoreCleared = true
+          +            for store in [oldStore, recoveryStore] {
+          +                for key in [SecretKeys.session, SecretKeys.machineID] {
+          +                    do {
+          +                        try store.delete(key)
+          +                        if try store.read(key) == nil {
+          +                            log.info("recovery", "Cleared Steam key: \(key) in \(store.service)")
+          +                        } else {
+          +                            if store.service == recoveryStore.service { recoveryStoreCleared = false }
+          +                            log.warn("recovery", "Steam key remains in \(store.service)")
+          +                        }
+          +                    } catch {
+          +                        if store.service == recoveryStore.service { recoveryStoreCleared = false }
+          +                        log.warn("recovery", "Keychain reset failed: \(error)")
+          +                    }
+          +                }
+          +            }
+          +            let state = layout.stateRoot.appendingPathComponent("steam")
+          +            for name in ["service.json", "steam-games.json", "steam-owned-apps.json", "steam-game-profiles.json", "steam-stats"] {
+          +                let url = state.appendingPathComponent(name)
+          +                if fm.fileExists(atPath: url.path) {
+          +                    do { try fm.removeItem(at: url); log.info("recovery", "Removed \(name)") }
+          +                    catch { log.warn("recovery", "Could not remove \(name): \(error)") }
+          +                }
+          +            }
+          +            UserDefaults.standard.removeObject(forKey: Self.downloadWantedKey)
+          +            if recoveryStoreCleared { UserDefaults.standard.set(true, forKey: recoveryKey) }
+          +            log.info("recovery", "Steam reset finished; signing certificate, game data and cloud saves untouched")
+          +        }
+          +        let session = SteamSession(store: recoveryStore, log: log)
+                   service = SteamService(backend: session, log: log, stateDirectory: layout.stateRoot.appendingPathComponent("steam"))
+                   let service = service
+                   Task { @MainActor in
+          @@ -112,7 +150,9 @@ final class SteamCenter: ObservableObject {
+                       }
+                   }
+                   Task { @MainActor in
+          -            await service.restoreIfPossible()
+          +            self.log.info("recovery", "Steam restore starting")
+          +            let state = await service.restoreIfPossible()
+          +            self.log.info("recovery", "Steam restore finished; account present: \(state.account != nil)")
+                       self.refreshGame()
+                   }
+                   let staging = layout.stagingRoot
+          @@ -263,11 +303,37 @@ final class SteamCenter: ObservableObject {
+               }
+           
+               func refreshLibrary() async {
+          -        persona = try? await service.backend.personaName()
+          -        if let games = try? await service.ownedGames(refresh: owned == nil) {
+          -            owned = games.contains { $0.info.appID == Self.bg3 }
+          -        } else if let cached = await service.cachedGames() {
+          -            owned = cached.games.contains { $0.info.appID == Self.bg3 }  // без связи — последний список аккаунта
+          +        guard !libraryChecking else { return }
+          +        libraryChecking = true
+          +        libraryError = nil
+          +        librarySlow = false
+          +        defer { libraryChecking = false; librarySlow = false }
+          +        let watchdog = Task { @MainActor in
+          +            do { try await Task.sleep(for: .seconds(75)) } catch { return }
+          +            guard !Task.isCancelled, self.libraryChecking else { return }
+          +            self.librarySlow = true
+          +            self.log.warn("recovery", "Library request still running after 75 seconds")
+          +        }
+          +        defer { watchdog.cancel() }
+          +        log.info("recovery", "Library check starting")
+          +        do {
+          +            persona = try await service.backend.personaName()
+          +            log.info("recovery", "Persona request finished")
+          +        } catch {
+          +            log.warn("recovery", "Persona request failed: \(error)")
+          +        }
+          +        do {
+          +            owned = try await service.ownsApp(Self.bg3, refresh: owned == nil)
+          +            log.info("recovery", "Library check completed; BG3 ownership: \(owned == true)")
+          +        } catch {
+          +            log.warn("recovery", "Library check failed: \(error)")
+          +            if let cached = await service.cachedAppOwnership(Self.bg3) {
+          +                owned = cached
+          +                log.info("recovery", "Using cached ownership result")
+          +            } else {
+          +                owned = nil
+          +                libraryError = "Steam library check failed. Retry or share steam.log from Files."
+          +            }
+                   }
+                   refreshGame()
+                   if case .signedIn = account, game == .ready, cloud == .idle { await syncSaves() }  // при запуске приложения
+          diff --git a/vendor/playport/SteamClient/Sources/SteamClientKit/Service/SteamService.swift b/vendor/playport/SteamClient/Sources/SteamClientKit/Service/SteamService.swift
+          index 5f9692d..5a81a7d 100644
+          --- a/vendor/playport/SteamClient/Sources/SteamClientKit/Service/SteamService.swift
+          +++ b/vendor/playport/SteamClient/Sources/SteamClientKit/Service/SteamService.swift
+          @@ -503,6 +503,59 @@ public actor SteamService {
+           
+               // MARK: library
+           
+          +    /// A single-title license check does not require any PICS app metadata.
+          +    /// Keep the authenticated package grants separate from the full games cache.
+          +    public func ownsApp(_ appID: UInt32, refresh: Bool) async throws -> Bool {
+          +        try checkNotSuspended()
+          +        if !refresh, let cached = cachedAppOwnership(appID) { return cached }
+          +        if case .signedIn = state {} else { await restoreIfPossible() }
+          +        guard case let .signedIn(account) = state else { throw SteamError.notLoggedOn }
+          +        log.info("library", "Checking license grants for app \(appID)")
+          +        let licenses = try await backend.awaitLicenses(timeout: 20)
+          +        log.info("library", "Received \(licenses.count) licenses; resolving packages")
+          +        let ids = try await backend.ownedAppIDs(licenses: licenses)
+          +        guard case let .signedIn(current) = state,
+          +              current.accountTag == account.accountTag, current.steamIDTag == account.steamIDTag
+          +        else { throw SteamError.notLoggedOn }
+          +        let result = ids.contains(appID)
+          +        saveOwnership(OwnershipSnapshot(accountTag: account.accountTag, steamIDTag: account.steamIDTag, ids: ids))
+          +        log.info("library", "Resolved \(ids.count) licensed apps; app \(appID) owned: \(result); no PICS app records requested")
+          +        return result
+          +    }
+          +
+          +    /// Last authenticated package grants of this account, for offline play.
+          +    public func cachedAppOwnership(_ appID: UInt32) -> Bool? {
+          +        guard let account = state.account else { return nil }
+          +        let snapshot: OwnershipSnapshot?
+          +        if let url = ownershipURL {
+          +            snapshot = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(OwnershipSnapshot.self, from: $0) }
+          +        } else {
+          +            snapshot = memoryOwnership
+          +        }
+          +        guard let snapshot, snapshot.accountTag == account.accountTag,
+          +              snapshot.steamIDTag == account.steamIDTag else { return nil }
+          +        return snapshot.ids.contains(appID)
+          +    }
+          +
+          +    private struct OwnershipSnapshot: Codable {
+          +        var accountTag: String
+          +        var steamIDTag: String
+          +        var ids: [UInt32]
+          +    }
+          +
+          +    private var ownershipURL: URL? { stateDirectory?.appendingPathComponent("steam-owned-apps.json") }
+          +    private var memoryOwnership: OwnershipSnapshot?
+          +
+          +    private func saveOwnership(_ snapshot: OwnershipSnapshot) {
+          +        guard let url = ownershipURL else { memoryOwnership = snapshot; return }
+          +        do {
+          +            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+          +            try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+          +        } catch {
+          +            log.warn("library", "Couldn't cache license grants: \(error)")
+          +        }
+          +    }
+          +
+               /// The owned-games list as last cached for the current account, for an
+               /// instant first paint; nil when there is none, or when it was cached
+               /// before branches were read (so the version picker has them).
+          @@ -520,9 +573,13 @@ public actor SteamService {
+                   if !refresh, let cached = cachedGames() { return cached.games }
+                   if case .signedIn = state {} else { await restoreIfPossible() }
+                   guard case let .signedIn(account) = state else { throw SteamError.notLoggedOn }
+          +        log.info("library", "Waiting for Steam licenses")
+                   let licenses = try await backend.awaitLicenses(timeout: 20)
+          +        log.info("library", "Received \(licenses.count) licenses; resolving packages")
+                   let ids = try await backend.ownedAppIDs(licenses: licenses)
+          +        log.info("library", "Resolved \(ids.count) apps; requesting PICS records")
+                   let records = try await backend.appRecords(ids)
+          +        log.info("library", "Received \(records.count) PICS records")
+                   var infos: [SteamAppInfo] = []
+                   for id in ids {
+                       guard let kv = records[id] else { continue }
+          @@ -1173,6 +1230,8 @@ public actor SteamService {
+               /// The games list, the emulator's profiles and the kept stats: account data a sign-out removes.
+               private func clearGamesCache() {
+                   memoryGames = nil
+          +        memoryOwnership = nil
+          +        if let url = ownershipURL { try? FileManager.default.removeItem(at: url) }
+                   memoryProfiles = nil
+                   memoryStats = [:]
+                   memoryCloud = [:]
+          diff --git a/vendor/playport/SteamClient/Tests/SteamClientKitTests/ServiceTests.swift b/vendor/playport/SteamClient/Tests/SteamClientKitTests/ServiceTests.swift
+          index 9393a8a..99e6817 100644
+          --- a/vendor/playport/SteamClient/Tests/SteamClientKitTests/ServiceTests.swift
+          +++ b/vendor/playport/SteamClient/Tests/SteamClientKitTests/ServiceTests.swift
+          @@ -732,6 +732,29 @@ final class LibraryServiceTests: XCTestCase {
+                   return s
+               }
+           
+          +    func testSingleAppOwnershipDoesNotRequestPICSAndCachesByAccount() async throws {
+          +        let b = FakeBackend()
+          +        await b.set(library: [7, 22460, 1086940], [:])
+          +        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("svc-ownership-\(UUID().uuidString)")
+          +        defer { try? FileManager.default.removeItem(at: dir) }
+          +        let s = await signedIn(b, dir: dir)
+          +        let owned = try await s.ownsApp(1086940, refresh: true)
+          +        XCTAssertTrue(owned)
+          +        let notOwned = try await s.ownsApp(12345, refresh: false)
+          +        XCTAssertFalse(notOwned)
+          +        let recordCalls = await b.count("records")
+          +        XCTAssertEqual(recordCalls, 0, "unrelated PICS records must never be fetched")
+          +        let restored = await signedIn(b, dir: dir)
+          +        let cached = await restored.cachedAppOwnership(1086940)
+          +        XCTAssertEqual(cached, true)
+          +        await b.set(restore: .success(AccountSummary(accountTag: "acct#ffff", steamIDTag: "sid#ffff", anonymous: false, cellID: 1, heartbeatSeconds: 9)))
+          +        let other = await signedIn(b, dir: dir)
+          +        let otherCache = await other.cachedAppOwnership(1086940)
+          +        XCTAssertNil(otherCache)
+          +        _ = try await other.signOut()
+          +        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("steam-owned-apps.json").path))
+          +    }
+          +
+               func testOwnedGamesAndCache() async throws {
+                   let b = FakeBackend()
+                   await b.set(library: [367520, 10, 20, 50, 60, 70], [
+          RECOVERY_PATCH
+          git apply --check /tmp/bg3-recovery.patch
+          git apply /tmp/bg3-recovery.patch
+          git diff --check
+      - name: Check toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! command -v xcodegen; then brew install xcodegen; fi
+      - name: Test targeted Steam ownership check
+        run: swift test --package-path vendor/playport/SteamClient --filter testSingleAppOwnershipDoesNotRequestPICSAndCachesByAccount
+      - name: Build recovery IPA
+        run: sh tools/make_ipa.sh
+      - name: Verify IPA and entitlement
+        run: |
+          test -s build/BG3iOS.ipa
+          unzip -tq build/BG3iOS.ipa
+          TEMP=$(mktemp -d)
+          unzip -q build/BG3iOS.ipa -d "$TEMP"
+          codesign -d --entitlements :- "$TEMP/Payload/MacportLab.app" > "$TEMP/entitlements.plist"
+          /usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' "$TEMP/entitlements.plist" | grep -x true
+          strings "$TEMP/Payload/MacportLab.app/MacportLab" | grep -F 'com.redpax.macport.steam.recovery1' > /dev/null
+          mv build/BG3iOS.ipa build/BG3iOS-Recovery-2.ipa
+          shasum -a 256 build/BG3iOS-Recovery-2.ipa
+      - name: Upload recovery IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: BG3iOS-Recovery-2-IPA
+          path: build/BG3iOS-Recovery-2.ipa
+          if-no-files-found: error
+          retention-days: 7
