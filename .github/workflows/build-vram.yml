@@ -1,0 +1,56 @@
+name: Build BG3iOS 1.6 VRAM preview
+on:
+  workflow_dispatch:
+  push:
+    branches: [vram-main-preview]
+    paths:
+      - '.github/workflows/build-vram.yml'
+      - 'lab/Sources/MacportLab/FPSOverlay.swift'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - name: Check out VRAM-only preview
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check toolchain and scope
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! command -v xcodegen; then brew install xcodegen; fi
+          git diff --check ac18ad54f282e964085e4c87ccdf171c8bcfc6d6 HEAD
+          git diff --name-only ac18ad54f282e964085e4c87ccdf171c8bcfc6d6 HEAD | sort > /tmp/changed-files
+          printf '%s\n' '.github/workflows/build-vram.yml' 'lab/Sources/MacportLab/FPSOverlay.swift' | diff - /tmp/changed-files
+      - name: Build standard sideload IPA
+        run: sh tools/make_ipa.sh
+      - name: Verify IPA and VRAM feature
+        run: |
+          test -s build/BG3iOS.ipa
+          unzip -tq build/BG3iOS.ipa
+          TEMP=$(mktemp -d)
+          unzip -q build/BG3iOS.ipa -d "$TEMP"
+          APP="$TEMP/Payload/MacportLab.app"
+          codesign -d --entitlements :- "$APP" > "$TEMP/entitlements.plist"
+          /usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' "$TEMP/entitlements.plist" | grep -x true
+          test ! -e "$APP/embedded.mobileprovision"
+          test ! -e "$APP/shims/FlekSigningProbe.b64"
+          test ! -e "$APP/shims/FlekSigningProbe.dylib"
+          strings "$APP/MacportLab" > "$TEMP/launcher.strings"
+          grep -F 'VRAM %.2f GiB' "$TEMP/launcher.strings"
+          grep -F 'currentAllocatedSize' "$TEMP/launcher.strings"
+          if grep -Fq 'FlekDeck Signing' "$TEMP/launcher.strings"; then exit 1; fi
+          mv build/BG3iOS.ipa build/BG3iOS-1.6-VRAM.ipa
+          shasum -a 256 build/BG3iOS-1.6-VRAM.ipa
+      - name: Upload VRAM preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: BG3iOS-1.6-VRAM-IPA
+          path: build/BG3iOS-1.6-VRAM.ipa
+          if-no-files-found: error
+          retention-days: 7
