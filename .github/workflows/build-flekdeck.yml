@@ -1,4 +1,4 @@
-name: Build BG3iOS FlekDeck signing preview
+name: Build BG3iOS FlekDeck VRAM overlay preview
 on:
   workflow_dispatch:
   push:
@@ -16,7 +16,7 @@ jobs:
         with:
           ref: e4f1a7f28f9c3aa4a007a8181c38a93907324da5
           persist-credentials: false
-      - name: Apply Recovery 2, achievements, and host-signing preview
+      - name: Apply Recovery 2, achievements, host-signing preview, and VRAM overlay
         run: |
           cat > /tmp/bg3-flekdeck.patch <<'FLEKDECK_PATCH'
           diff --git a/kit/Package.swift b/kit/Package.swift
@@ -1621,6 +1621,58 @@ jobs:
                func testOwnedGamesAndCache() async throws {
                    let b = FakeBackend()
                    await b.set(library: [367520, 10, 20, 50, 60, 70], [
+          diff --git a/lab/Sources/MacportLab/FPSOverlay.swift b/lab/Sources/MacportLab/FPSOverlay.swift
+          index 64c34ae..bf84764 100644
+          --- a/lab/Sources/MacportLab/FPSOverlay.swift
+          +++ b/lab/Sources/MacportLab/FPSOverlay.swift
+          @@ -6,6 +6,7 @@
+           // Показать и спрятать — удержание тремя пальцами около секунды (жест вешает экранный геймпад или, без него,
+           // окно игры). С «Play with FPS Counter» (--fps) строка видна с запуска, с «Play» — скрыта.
+           
+          +import Metal
+           import UIKit
+           
+           @MainActor
+          @@ -19,6 +20,9 @@ final class FPSOverlay: NSObject {
+               private var lastGPU = 0.0
+               private var lastTime = CACurrentMediaTime()
+               private var waiting: NSObjectProtocol?
+          +    // Metal reports allocated GPU resources (shared system RAM on iPhone).
+          +    // Lazily acquire the default device only when the overlay is visible.
+          +    private lazy var memoryDevice = MTLCreateSystemDefaultDevice()
+           
+               // gestureOnGameWindow — без экранного геймпада касания идут прямо в окно игры: жест вешается на него.
+               func start(visible: Bool, gestureOnGameWindow: Bool) {
+          @@ -32,12 +36,15 @@ final class FPSOverlay: NSObject {
+                   label.layer.masksToBounds = true
+                   label.text = "— FPS"
+                   label.textColor = .white
+          +        label.adjustsFontSizeToFitWidth = true
+          +        label.minimumScaleFactor = 0.75
+                   label.translatesAutoresizingMaskIntoConstraints = false
+                   controller.view.addSubview(label)
+                   let guide = controller.view.safeAreaLayoutGuide
+                   NSLayoutConstraint.activate([
+                       label.topAnchor.constraint(equalTo: guide.topAnchor, constant: 6),
+                       label.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -6),
+          +            label.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 6),
+                   ])
+                   // Окно над окном игры и экранным геймпадом, без касаний: они уходят в игру.
+                   let overlay = UIWindow(windowScene: scene)
+          @@ -115,6 +122,13 @@ final class FPSOverlay: NSObject {
+                   text.append(NSAttributedString(string: String(format: " · GPU %.0f ms · Thermal ", gpuMs),
+                                                  attributes: [.foregroundColor: UIColor.white]))
+                   text.append(NSAttributedString(string: thermal, attributes: [.foregroundColor: thermalColor]))
+          +        let vram: String
+          +        if let device = memoryDevice {
+          +            vram = String(format: " · VRAM %.2f GiB", Double(device.currentAllocatedSize) / 1_073_741_824.0)
+          +        } else {
+          +            vram = " · VRAM —"
+          +        }
+          +        text.append(NSAttributedString(string: vram, attributes: [.foregroundColor: UIColor.white]))
+                   label.attributedText = text
+               }
+           }
           FLEKDECK_PATCH
           git apply --check /tmp/bg3-flekdeck.patch
           git apply /tmp/bg3-flekdeck.patch
@@ -1658,12 +1710,14 @@ jobs:
           grep -F 'com.redpax.macport.steam.recovery1' "$TEMP/launcher.strings"
           grep -F 'ACHIEVEMENT UNLOCKED' "$TEMP/launcher.strings"
           grep -F 'FlekDeck Signing' "$TEMP/launcher.strings"
-          mv build/BG3iOS.ipa build/BG3iOS-FlekDeck-Preview.ipa
-          shasum -a 256 build/BG3iOS-FlekDeck-Preview.ipa
+          grep -F 'VRAM %.2f GiB' "$TEMP/launcher.strings"
+          grep -F 'currentAllocatedSize' "$TEMP/launcher.strings"
+          mv build/BG3iOS.ipa build/BG3iOS-FlekDeck-VRAM.ipa
+          shasum -a 256 build/BG3iOS-FlekDeck-VRAM.ipa
       - name: Upload FlekDeck preview
         uses: actions/upload-artifact@v4
         with:
-          name: BG3iOS-FlekDeck-Preview-IPA
-          path: build/BG3iOS-FlekDeck-Preview.ipa
+          name: BG3iOS-FlekDeck-VRAM-IPA
+          path: build/BG3iOS-FlekDeck-VRAM.ipa
           if-no-files-found: error
           retention-days: 7
