@@ -6,6 +6,7 @@
 // Показать и спрятать — удержание тремя пальцами около секунды (жест вешает экранный геймпад или, без него,
 // окно игры). С «Play with FPS Counter» (--fps) строка видна с запуска, с «Play» — скрыта.
 
+import Metal
 import UIKit
 
 @MainActor
@@ -19,6 +20,9 @@ final class FPSOverlay: NSObject {
     private var lastGPU = 0.0
     private var lastTime = CACurrentMediaTime()
     private var waiting: NSObjectProtocol?
+    // Metal tracks GPU resource allocations in the iPhone's unified memory.
+    // Lazily initialize and sample it only while the existing HUD is visible.
+    private lazy var memoryDevice = MTLCreateSystemDefaultDevice()
 
     // gestureOnGameWindow — без экранного геймпада касания идут прямо в окно игры: жест вешается на него.
     func start(visible: Bool, gestureOnGameWindow: Bool) {
@@ -32,12 +36,15 @@ final class FPSOverlay: NSObject {
         label.layer.masksToBounds = true
         label.text = "— FPS"
         label.textColor = .white
+        label.adjustsFontSizeToFitWidth = true
+        label.minimumScaleFactor = 0.75
         label.translatesAutoresizingMaskIntoConstraints = false
         controller.view.addSubview(label)
         let guide = controller.view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             label.topAnchor.constraint(equalTo: guide.topAnchor, constant: 6),
             label.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -6),
+            label.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 6),
         ])
         // Окно над окном игры и экранным геймпадом, без касаний: они уходят в игру.
         let overlay = UIWindow(windowScene: scene)
@@ -115,6 +122,13 @@ final class FPSOverlay: NSObject {
         text.append(NSAttributedString(string: String(format: " · GPU %.0f ms · Thermal ", gpuMs),
                                        attributes: [.foregroundColor: UIColor.white]))
         text.append(NSAttributedString(string: thermal, attributes: [.foregroundColor: thermalColor]))
+        let vram: String
+        if let device = memoryDevice {
+            vram = String(format: " · VRAM %.2f GiB", Double(device.currentAllocatedSize) / 1_073_741_824.0)
+        } else {
+            vram = " · VRAM —"
+        }
+        text.append(NSAttributedString(string: vram, attributes: [.foregroundColor: UIColor.white]))
         label.attributedText = text
     }
 }
