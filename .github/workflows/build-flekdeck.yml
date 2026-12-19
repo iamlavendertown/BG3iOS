@@ -1,0 +1,1669 @@
+name: Build BG3iOS FlekDeck signing preview
+on:
+  workflow_dispatch:
+  push:
+    branches: [flekdeck-preview]
+    paths: ['.github/workflows/build-flekdeck.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - name: Check out original iOS 27.2 signing fix
+        uses: actions/checkout@v4
+        with:
+          ref: e4f1a7f28f9c3aa4a007a8181c38a93907324da5
+          persist-credentials: false
+      - name: Apply Recovery 2, achievements, and host-signing preview
+        run: |
+          cat > /tmp/bg3-flekdeck.patch <<'FLEKDECK_PATCH'
+          diff --git a/kit/Package.swift b/kit/Package.swift
+          index 1c6fbb4..b82e94b 100644
+          --- a/kit/Package.swift
+          +++ b/kit/Package.swift
+          @@ -17,5 +17,6 @@ let package = Package(
+                   .executableTarget(name: "PrepTool", dependencies: ["MachOSign", "MacportPrep"]),
+                   .executableTarget(name: "SignTool", dependencies: ["MachOSign"]),
+                   .executableTarget(name: "ExportIdentity"),
+          +        .testTarget(name: "MacportPrepTests", dependencies: ["MacportPrep"]),
+               ]
+           )
+          diff --git a/kit/Sources/MacportPrep/HostSignedMachO.swift b/kit/Sources/MacportPrep/HostSignedMachO.swift
+          new file mode 100644
+          index 0000000..5d7e5bb
+          --- /dev/null
+          +++ b/kit/Sources/MacportPrep/HostSignedMachO.swift
+          @@ -0,0 +1,86 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +import CryptoKit
+          +import Foundation
+          +
+          +public enum HostSignedMachO {
+          +    public struct Identity: Sendable, Equatable {
+          +        public let team: String
+          +        public let identifier: String
+          +    }
+          +
+          +    /// Checks ordinary embedded CodeDirectory page hashes and the presence of a CMS signature.
+          +    /// This is a preflight, not a replacement for iOS's trust and entitlement validation.
+          +    public static func identity(of url: URL) throws -> Identity? {
+          +        try identity(data: Data(contentsOf: url, options: [.mappedIfSafe]))
+          +    }
+          +
+          +    public static func identity(data: Data) -> Identity? {
+          +        func uint(_ offset: Int, big: Bool = false) -> UInt32? {
+          +            guard offset >= 0, offset <= data.count - 4 else { return nil }
+          +            let n = (0..<4).reduce(UInt32(0)) { $0 | UInt32(data[offset + $1]) << (8 * $1) }
+          +            return big ? n.byteSwapped : n
+          +        }
+          +        func b(_ offset: Int) -> Int? { uint(offset, big: true).map(Int.init) }
+          +        guard uint(0) == 0xfeedfacf, let n = uint(16), n <= 32768,
+          +              let commands = uint(20), Int(commands) <= data.count - 32 else { return nil }
+          +        var position = 32, signature: (Int, Int)?
+          +        let end = 32 + Int(commands)
+          +        for _ in 0..<n {
+          +            guard position <= end - 8, let cmd = uint(position), let size = uint(position + 4),
+          +                  size >= 8, Int(size) <= end - position else { return nil }
+          +            if cmd == 0x1d, size >= 16, let offset = uint(position + 8), let len = uint(position + 12) {
+          +                signature = (Int(offset), Int(len))
+          +            }
+          +            position += Int(size)
+          +        }
+          +        guard let (base, size) = signature, base >= end, size >= 12, base <= data.count - size,
+          +              uint(base, big: true) == 0xfade0cc0, let length = b(base + 4),
+          +              length >= 12, length <= size, let count = b(base + 8), count <= (length - 12) / 8 else { return nil }
+          +        var directories: [Int] = []
+          +        var cms = false
+          +        let blobEnd = base + length
+          +        for i in 0..<count {
+          +            let index = base + 12 + i * 8
+          +            guard let type = b(index), let rel = b(index + 4), rel >= 12 + count * 8, rel <= length - 8 else { return nil }
+          +            let start = base + rel
+          +            guard let subLength = b(start + 4), subLength >= 8, subLength <= blobEnd - start else { return nil }
+          +            if type == 0x10000, uint(start, big: true) == 0xfade0b01, subLength > 8 { cms = true }
+          +            if type == 0 || (type >= 0x1000 && type < 0x1006), uint(start, big: true) == 0xfade0c02 {
+          +                directories.append(start)
+          +            }
+          +        }
+          +        guard cms else { return nil }
+          +        for cd in directories {
+          +            guard let len = b(cd + 4), len >= 52, let version = b(cd + 8), version >= 0x20200,
+          +                  let flags = b(cd + 12), flags & 2 == 0,
+          +                  let hashOffset = b(cd + 16), let identOffset = b(cd + 20),
+          +                  let slots = b(cd + 28), let codeLimit = b(cd + 32),
+          +                  let teamOffset = b(cd + 48), codeLimit == base,
+          +                  cd + len <= blobEnd else { continue }
+          +            let hashSize = Int(data[cd + 36]), type = data[cd + 37], shift = Int(data[cd + 39])
+          +            // A full SHA-256 directory is emitted by the host signer.
+          +            guard hashSize == 32, type == 2, (12...16).contains(shift),
+          +                  hashOffset >= 52, hashOffset <= len,
+          +                  slots <= (len - hashOffset) / hashSize else { continue }
+          +            let pageSize = 1 << shift
+          +            guard slots == (codeLimit + pageSize - 1) / pageSize else { continue }
+          +            func string(_ rel: Int) -> String? {
+          +                guard rel >= 52, rel < len else { return nil }
+          +                let range = (cd + rel)..<(cd + len)
+          +                guard let zero = data[range].firstIndex(of: 0), zero > range.lowerBound else { return nil }
+          +                return String(data: data[range.lowerBound..<zero], encoding: .utf8)
+          +            }
+          +            guard let team = string(teamOffset), team.count == 10,
+          +                  team.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) }),
+          +                  let identifier = string(identOffset) else { continue }
+          +            var matches = true
+          +            for i in 0..<slots {
+          +                let start = i * pageSize, stop = min(start + pageSize, codeLimit)
+          +                let h = cd + hashOffset + i * hashSize
+          +                if Data(SHA256.hash(data: data[start..<stop])) != data[h..<(h + hashSize)] { matches = false; break }
+          +            }
+          +            if matches { return Identity(team: team, identifier: identifier) }
+          +        }
+          +        return nil
+          +    }
+          +}
+          diff --git a/kit/Tests/MacportPrepTests/HostSignedMachOTests.swift b/kit/Tests/MacportPrepTests/HostSignedMachOTests.swift
+          new file mode 100644
+          index 0000000..ace0141
+          --- /dev/null
+          +++ b/kit/Tests/MacportPrepTests/HostSignedMachOTests.swift
+          @@ -0,0 +1,54 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +import CryptoKit
+          +import Foundation
+          +import XCTest
+          +@testable import MacportPrep
+          +
+          +final class HostSignedMachOTests: XCTestCase {
+          +    private func word(_ n: UInt32, big: Bool = true) -> Data {
+          +        var value = big ? n.bigEndian : n.littleEndian
+          +        return Data(bytes: &value, count: 4)
+          +    }
+          +
+          +    // Synthetic fixture, not a runnable library or a valid Apple CMS signature.
+          +    // Tests the preflight parser and page-hash checks; iOS remains the trust authority.
+          +    private func fixture(cms: Bool = true, flags: UInt32 = 0) -> Data {
+          +        let team = Data("ABCDE12345\0".utf8), id = Data("com.test.host\0".utf8)
+          +        let identOffset = 52, teamOffset = identOffset + id.count, hashOffset = teamOffset + team.count
+          +        let cdLength = hashOffset + 32, cmsLength = cms ? 9 : 0
+          +        let count = cms ? 2 : 1
+          +        let cdOffset = 12 + count * 8, length = cdOffset + cdLength + cmsLength
+          +        var data = Data(repeating: 0, count: 4096)
+          +        func le(_ index: Int, _ n: UInt32) { data.replaceSubrange(index..<(index + 4), with: word(n, big: false)) }
+          +        le(0, 0xfeedfacf); le(12, 6); le(16, 1); le(20, 16)
+          +        le(32, 0x1d); le(36, 16); le(40, 4096); le(44, UInt32(length))
+          +        var cd = Data()
+          +        let words: [UInt32] = [0xfade0c02, UInt32(cdLength), 0x20200, flags, UInt32(hashOffset),
+          +                               UInt32(identOffset), 0, 1, 4096]
+          +        for value in words { cd += word(value) }
+          +        cd += Data([32, 2, 0, 12])
+          +        cd += word(0) + word(0) + word(UInt32(teamOffset))
+          +        cd += id + team + Data(SHA256.hash(data: data))
+          +        var blob = word(0xfade0cc0) + word(UInt32(length)) + word(UInt32(count))
+          +        blob += word(0) + word(UInt32(cdOffset))
+          +        if cms { blob += word(0x10000) + word(UInt32(cdOffset + cdLength)) }
+          +        blob += cd
+          +        if cms { blob += word(0xfade0b01) + word(9) + Data([1]) }
+          +        return data + blob
+          +    }
+          +
+          +    func testHostMetadataAndPageHash() {
+          +        let result = HostSignedMachO.identity(data: fixture())
+          +        XCTAssertEqual(result?.team, "ABCDE12345")
+          +        XCTAssertEqual(result?.identifier, "com.test.host")
+          +        var changed = fixture()
+          +        changed[100] ^= 1
+          +        XCTAssertNil(HostSignedMachO.identity(data: changed))
+          +    }
+          +    func testRejectAdHocMissingCMSAndTruncation() {
+          +        XCTAssertNil(HostSignedMachO.identity(data: fixture(cms: false)))
+          +        XCTAssertNil(HostSignedMachO.identity(data: fixture(flags: 2)))
+          +        XCTAssertNil(HostSignedMachO.identity(data: Data(fixture().dropLast())))
+          +        XCTAssertNil(HostSignedMachO.identity(data: Data([0xcf,0xfa,0xed,0xfe])))
+          +    }
+          +}
+          diff --git a/lab/Sources/MacportLab/AchievementRuntime.swift b/lab/Sources/MacportLab/AchievementRuntime.swift
+          new file mode 100644
+          index 0000000..3b9ef89
+          --- /dev/null
+          +++ b/lab/Sources/MacportLab/AchievementRuntime.swift
+          @@ -0,0 +1,255 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +import CryptoKit
+          +import Foundation
+          +import SteamClientKit
+          +import UIKit
+          +
+          +/// Account-scoped bridge between the game's local Steam shim and Steam's real stats snapshot.
+          +/// Journal A rows are written only by successful game StoreStats calls. Never import save-file
+          +/// flags or mark an achievement earned from metadata alone. The game can play offline.
+          +@MainActor
+          +final class AchievementRuntime {
+          +    static let shared = AchievementRuntime()
+          +    private let appID: UInt32 = 1086940
+          +    private var journal: URL?
+          +    private var seen = Set<String>()
+          +    private var info: [String: StatsSchema.Achievement] = [:]
+          +    private var language = "english"
+          +    private var lastSize: UInt64 = 0
+          +    private var timer: Timer?
+          +    private var queue: [String] = []
+          +    private var overlay: UIWindow?
+          +    private var showing = false
+          +
+          +    private func unlocks(_ file: URL) -> [String: UInt32] {
+          +        guard let data = try? String(contentsOf: file, encoding: .utf8) else { return [:] }
+          +        var result: [String: UInt32] = [:]
+          +        // Ignore an incomplete last line if the app was interrupted during a write.
+          +        for row in data.split(separator: "\n", omittingEmptySubsequences: false).dropLast() {
+          +            let fields = row.split(separator: "\t", omittingEmptySubsequences: false)
+          +            if fields.count == 3, fields[0] == "A", let t = UInt32(fields[2]), !fields[1].isEmpty {
+          +                result[String(fields[1])] = t
+          +            }
+          +        }
+          +        return result
+          +    }
+          +
+          +    private func cleanName(_ name: String) -> Bool {
+          +        !name.isEmpty && name.utf8.count < 128 && name.utf8.allSatisfy { $0 >= 32 && $0 != 127 }
+          +    }
+          +
+          +    private func seed(_ snapshot: UserStatsSnapshot?, id: UInt64, in dir: URL, log: Logger) throws {
+          +        var rows: [String] = []
+          +        info.removeAll()
+          +        if let snapshot {
+          +            for a in snapshot.schema.achievements where cleanName(a.name) {
+          +                info[a.name] = a
+          +                rows.append("K\t\(a.name)\t0")
+          +                if snapshot.unlocked(a) { rows.append("A\t\(a.name)\t\(snapshot.unlockTime(a))") }
+          +            }
+          +            for s in snapshot.schema.stats where cleanName(s.name) {
+          +                let value: UInt32 = snapshot.values[s.id] ?? {
+          +                    switch s.kind {
+          +                    case .int: UInt32(bitPattern: Int32(s.defaultValue ?? "0") ?? 0)
+          +                    case .float, .avgrate: (Float(s.defaultValue ?? "0") ?? 0).bitPattern
+          +                    }
+          +                }()
+          +                rows.append("S\t\(s.name)\t\(value)")
+          +            }
+          +        }
+          +        let seedURL = dir.appendingPathComponent("seed.tsv")
+          +        let journalURL = dir.appendingPathComponent("game-events.tsv")
+          +        try (rows.joined(separator: "\n") + "\n").write(to: seedURL, atomically: true, encoding: .utf8)
+          +        if !FileManager.default.fileExists(atPath: journalURL.path) {
+          +            try Data().write(to: journalURL, options: .atomic)
+          +        }
+          +        journal = journalURL
+          +        seen = Set(unlocks(journalURL).keys)
+          +        if let snapshot {
+          +            seen.formUnion(snapshot.schema.achievements.filter(snapshot.unlocked).map(\.name))
+          +        }
+          +        // The shim is initialized after this point, when the prepared Mac game loads.
+          +        setenv("MP_ACHIEVEMENT_SEED", seedURL.path, 1)
+          +        setenv("MP_ACHIEVEMENT_JOURNAL", journalURL.path, 1)
+          +        setenv("MP_ACHIEVEMENT_STEAM_ID", String(id), 1)
+          +        lastSize = size(journalURL)
+          +        log.info("achievements", "Configured \(info.count) achievement names; \(seen.count) already earned")
+          +    }
+          +
+          +    /// Bounded by the caller's deadline; a failure never blocks offline play or clears progress.
+          +    func prepare(service: SteamService, root: URL, online: Bool, language: String, log: Logger) async {
+          +        self.language = language
+          +        journal = nil; info = [:]; seen = []
+          +        unsetenv("MP_ACHIEVEMENT_SEED"); unsetenv("MP_ACHIEVEMENT_JOURNAL"); unsetenv("MP_ACHIEVEMENT_STEAM_ID")
+          +        guard let session = try? await service.backend.storedSession(), session.steamID != 0 else { return }
+          +        let id = session.steamID
+          +        // Strong account separation, unlike a short redacted logging tag.
+          +        let key = SHA256.hash(data: Data(String(id).utf8)).map { String(format: "%02x", $0) }.joined()
+          +        let dir = root.appendingPathComponent("achievements-v1", isDirectory: true).appendingPathComponent(key, isDirectory: true)
+          +        let cache = dir.appendingPathComponent("snapshot.json")
+          +        let cached = (try? Data(contentsOf: cache)).flatMap { try? JSONDecoder().decode(UserStatsSnapshot.self, from: $0) }
+          +        do {
+          +            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+          +            try seed(cached?.appID == appID ? cached : nil, id: id, in: dir, log: log)
+          +        } catch {
+          +            log.warn("achievements", "Local setup failed: \(error)")
+          +            return
+          +        }
+          +        guard online else { return }
+          +        do {
+          +            var remote = try await service.backend.userStats(appID: appID)
+          +            try Task.checkCancellation()
+          +            guard remote.appID == appID, try await service.backend.storedSession()?.steamID == id else { return }
+          +            let local = unlocks(dir.appendingPathComponent("game-events.tsv"))
+          +            // Fetch the real schema first. Only game-originated committed names present in
+          +            // that schema can be sent; preserve every existing Steam achievement bit.
+          +            let plan = EmulatorStats.plan(steam: remote, local: .init(unlocked: local), baseline: nil)
+          +            if !plan.store.isEmpty {
+          +                try Task.checkCancellation()
+          +                _ = try await service.backend.storeUserStats(appID: appID, crc: remote.crc, values: plan.store)
+          +                log.info("achievements", "Sent \(plan.newUnlocks.count) game-originated unlock(s); verifying")
+          +                remote = try await service.backend.userStats(appID: appID)
+          +                let confirmed = remote.schema.achievements.filter { plan.newUnlocks.contains($0.name) && remote.unlocked($0) }.count
+          +                log.info("achievements", "Steam confirmed \(confirmed)/\(plan.newUnlocks.count) unlocks")
+          +            }
+          +            try Task.checkCancellation()
+          +            guard remote.appID == appID, try await service.backend.storedSession()?.steamID == id else { return }
+          +            try JSONEncoder().encode(remote).write(to: cache, options: .atomic)
+          +            try seed(remote, id: id, in: dir, log: log)
+          +        } catch {
+          +            log.warn("achievements", "Steam stats unavailable; using local progress: \(error)")
+          +        }
+          +    }
+          +
+          +    private func size(_ url: URL) -> UInt64 {
+          +        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+          +        return (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
+          +    }
+          +
+          +    func startOverlay() {
+          +        guard journal != nil, timer == nil else { return }
+          +        let t = Timer(timeInterval: 0.65, repeats: true) { _ in
+          +            MainActor.assumeIsolated { AchievementRuntime.shared.poll() }
+          +        }
+          +        RunLoop.main.add(t, forMode: .common)
+          +        timer = t
+          +        fputs("MPSteam achievements: overlay listening\n", stderr)
+          +    }
+          +
+          +    private func poll() {
+          +        guard let journal else { return }
+          +        let bytes = size(journal)
+          +        guard bytes != lastSize else { return }
+          +        lastSize = bytes
+          +        for name in unlocks(journal).keys.sorted() where seen.insert(name).inserted {
+          +            queue.append(name)
+          +            fputs("MPSteam achievements: queued notification \(name)\n", stderr)
+          +        }
+          +        showNext()
+          +    }
+          +
+          +    private func showNext() {
+          +        guard !showing, !queue.isEmpty,
+          +              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first else { return }
+          +        let name = queue.removeFirst()
+          +        let item = info[name]
+          +        let title = item.map { $0.text($0.displayName, language: language) } ?? name.replacingOccurrences(of: "_", with: " ")
+          +        let description = item?.description[language] ?? item?.description["english"] ?? ""
+          +        let controller = AchievementToastController(title: title, detail: description)
+          +        let window = UIWindow(windowScene: scene)
+          +        window.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.normal.rawValue + 120)
+          +        window.backgroundColor = .clear
+          +        window.isUserInteractionEnabled = false
+          +        window.rootViewController = controller
+          +        window.isHidden = false // Do not make key; game retains input and focus.
+          +        overlay = window
+          +        showing = true
+          +        controller.view.alpha = 0
+          +        UIView.animate(withDuration: 0.2) { controller.view.alpha = 1 }
+          +        if let icon = item?.icon, let url = iconURL(icon) {
+          +            // Official Steam community CDN; only retrieve the just-earned icon.
+          +            Task { @MainActor [weak controller] in
+          +                if let (data, _) = try? await URLSession.shared.data(from: url),
+          +                   data.count <= 2_000_000, let image = UIImage(data: data) { controller?.setIcon(image) }
+          +            }
+          +        }
+          +        let dismiss = Timer(timeInterval: 4, repeats: false) { _ in
+          +            MainActor.assumeIsolated { AchievementRuntime.shared.dismiss() }
+          +        }
+          +        RunLoop.main.add(dismiss, forMode: .common)
+          +    }
+          +
+          +    private func iconURL(_ icon: String) -> URL? {
+          +        let last = icon.split(separator: "/").last.map(String.init) ?? icon
+          +        let hash = last.hasSuffix(".jpg") ? String(last.dropLast(4)) : last
+          +        guard hash.count == 40, hash.allSatisfy({ $0.isHexDigit && $0.isASCII }) else { return nil }
+          +        return URL(string: "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/\(appID)/\(hash).jpg")
+          +    }
+          +
+          +    private func dismiss() {
+          +        guard let window = overlay else { showing = false; showNext(); return }
+          +        UIView.animate(withDuration: 0.18, animations: { window.alpha = 0 }) { _ in
+          +            window.isHidden = true
+          +            self.overlay = nil
+          +            self.showing = false
+          +            self.showNext()
+          +        }
+          +    }
+          +}
+          +
+          +private final class AchievementToastController: UIViewController {
+          +    private let titleText: String
+          +    private let detailText: String
+          +    private let icon = UIImageView()
+          +    init(title: String, detail: String) {
+          +        titleText = title; detailText = detail
+          +        super.init(nibName: nil, bundle: nil)
+          +    }
+          +    required init?(coder: NSCoder) { return nil }
+          +    override var prefersHomeIndicatorAutoHidden: Bool { true }
+          +    override var prefersStatusBarHidden: Bool { true }
+          +    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscapeRight }
+          +    override func viewDidLoad() {
+          +        super.viewDidLoad()
+          +        view.backgroundColor = .clear; view.isUserInteractionEnabled = false
+          +        let gold = UIColor(red: 0.97, green: 0.75, blue: 0.34, alpha: 1)
+          +        let card = UIView()
+          +        card.translatesAutoresizingMaskIntoConstraints = false
+          +        card.backgroundColor = UIColor(red: 0.09, green: 0.10, blue: 0.14, alpha: 0.97)
+          +        card.layer.cornerRadius = 14
+          +        card.layer.borderWidth = 1
+          +        card.layer.borderColor = gold.withAlphaComponent(0.65).cgColor
+          +        view.addSubview(card)
+          +        icon.image = UIImage(systemName: "trophy.fill")
+          +        icon.tintColor = gold; icon.contentMode = .scaleAspectFit
+          +        icon.backgroundColor = gold.withAlphaComponent(0.12)
+          +        icon.layer.cornerRadius = 9; icon.clipsToBounds = true
+          +        icon.translatesAutoresizingMaskIntoConstraints = false
+          +        func label(_ text: String, _ font: UIFont, _ color: UIColor, _ lines: Int) -> UILabel {
+          +            let l = UILabel(); l.text = text; l.font = font; l.textColor = color; l.numberOfLines = lines
+          +            return l
+          +        }
+          +        let caption = label("ACHIEVEMENT UNLOCKED", .systemFont(ofSize: 10, weight: .semibold), gold, 1)
+          +        let title = label(titleText, .systemFont(ofSize: 17, weight: .bold), .white, 2)
+          +        let detail = label(detailText, .systemFont(ofSize: 12), UIColor(white: 0.84, alpha: 1), 3)
+          +        let labels = UIStackView(arrangedSubviews: detailText.isEmpty ? [caption, title] : [caption, title, detail])
+          +        labels.axis = .vertical; labels.spacing = 4
+          +        let row = UIStackView(arrangedSubviews: [icon, labels])
+          +        row.axis = .horizontal; row.alignment = .center; row.spacing = 12
+          +        row.translatesAutoresizingMaskIntoConstraints = false; card.addSubview(row)
+          +        let guide = view.safeAreaLayoutGuide
+          +        NSLayoutConstraint.activate([
+          +            card.topAnchor.constraint(equalTo: guide.topAnchor, constant: 34),
+          +            card.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -12),
+          +            card.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 12),
+          +            card.widthAnchor.constraint(lessThanOrEqualToConstant: 350),
+          +            row.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+          +            row.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+          +            row.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+          +            row.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+          +            icon.widthAnchor.constraint(equalToConstant: 48),
+          +            icon.heightAnchor.constraint(equalToConstant: 48),
+          +        ])
+          +    }
+          +    func setIcon(_ image: UIImage) { icon.image = image; icon.contentMode = .scaleAspectFill }
+          +}
+          diff --git a/lab/Sources/MacportLab/App.swift b/lab/Sources/MacportLab/App.swift
+          index fff045a..0154fe5 100644
+          --- a/lab/Sources/MacportLab/App.swift
+          +++ b/lab/Sources/MacportLab/App.swift
+          @@ -20,6 +20,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
+           // iOS 27 требует жизненный цикл сцен: окно создаётся для сцены.
+           final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+               var window: UIWindow?
+          +    private var launchingGame = false
+           
+               func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions) {
+                   guard let scene = scene as? UIWindowScene else { return }
+          @@ -94,13 +95,19 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
+                               self?.window?.rootViewController?.present(alert, animated: true)
+                               return
+                           }
+          +                guard let self, !self.launchingGame else { return }
+          +                self.launchingGame = true
+          +                let accountAtLaunch = SteamCenter.shared.account.account
+                           Task { @MainActor in
+          +                    defer { self.launchingGame = false }
+                               await SteamCenter.shared.beforePlay()
+          -                    guard await SteamCenter.shared.prepareIfStale() else { return }
+          +                    guard SteamCenter.shared.canPlay,
+          +                          SteamCenter.shared.account.account == accountAtLaunch,
+          +                          await SteamCenter.shared.prepareIfStale() else { return }
+                               BG3Graphics.applyIfMissing()
+                               BG3Graphics.enableFrameCapOnce()
+                               BG3Language.apply(to: app)
+          -                    self?.start(.game(app, fps: fps))
+          +                    self.start(.game(app, fps: fps))
+                           }
+                       }))
+                       navigation.viewControllers = [home]
+          diff --git a/lab/Sources/MacportLab/FlekDeckSigning.swift b/lab/Sources/MacportLab/FlekDeckSigning.swift
+          new file mode 100644
+          index 0000000..43dec5b
+          --- /dev/null
+          +++ b/lab/Sources/MacportLab/FlekDeckSigning.swift
+          @@ -0,0 +1,163 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +import CryptoKit
+          +import Foundation
+          +import MacportPrep
+          +import UIKit
+          +import Darwin
+          +
+          +/// A two-phase, user-authorized signing workflow. FlekDeck signs the guest's
+          +/// own bundle using its existing Force Sign action. BG3iOS never touches the host key.
+          +enum FlekDeckSigning {
+          +    static let guestBundle = Bundle.main.bundleURL
+          +    static let guestExecutable = Bundle.main.executableURL
+          +    static let isGuest = FileManager.default.fileExists(atPath: guestBundle.appendingPathComponent("LCAppInfo.plist").path)
+          +    static let probeKey = "BG3FlekDeckProbeV1"
+          +    static var probeDir: URL { guestBundle.appendingPathComponent("Frameworks/BG3FlekSigningProbe", isDirectory: true) }
+          +    static var stageDir: URL { guestBundle.appendingPathComponent("Frameworks/BG3FlekGameSigning", isDirectory: true) }
+          +    static var probeFile: URL { probeDir.appendingPathComponent("FlekSigningProbe.dylib") }
+          +    static var manifestFile: URL { stageDir.appendingPathComponent("manifest.json") }
+          +    static var probeStaged: Bool { FileManager.default.fileExists(atPath: probeFile.path) }
+          +
+          +    enum Failure: LocalizedError {
+          +        case message(String)
+          +        var errorDescription: String? { if case let .message(m) = self { return m }; return nil }
+          +    }
+          +    struct Manifest: Codable {
+          +        let stamp: String
+          +        let paths: [String]
+          +    }
+          +    // The running guest's signature is immutable for this process; cache the check.
+          +    static let currentIdentity: HostSignedMachO.Identity? = {
+          +        guard let url = guestExecutable else { return nil }
+          +        return try? HostSignedMachO.identity(of: url)
+          +    }()
+          +    static func identity() throws -> HostSignedMachO.Identity {
+          +        guard let info = currentIdentity else {
+          +            throw Failure.message("Unable to verify the FlekDeck-signed BG3iOS executable. Open the guest's App Settings and use Force Sign.")
+          +        }
+          +        return info
+          +    }
+          +    static var probeStamp: String? {
+          +        guard isGuest, let info = try? identity() else { return nil }
+          +        return "v1:\(info.team):\(info.identifier):\(ProcessInfo.processInfo.operatingSystemVersionString)"
+          +    }
+          +    static var probePassed: Bool {
+          +        guard let stamp = probeStamp else { return false }
+          +        return UserDefaults.standard.string(forKey: probeKey) == stamp
+          +    }
+          +    static func stageProbe() throws {
+          +        guard isGuest else { throw Failure.message("This preview must run inside FlekDeck.") }
+          +        _ = try identity()
+          +        let fm = FileManager.default
+          +        guard let encodedURL = Bundle.main.url(forResource: "FlekSigningProbe", withExtension: "b64", subdirectory: "shims"),
+          +              let data = Data(base64Encoded: try Data(contentsOf: encodedURL), options: .ignoreUnknownCharacters) else {
+          +            throw Failure.message("Signing test resource missing.")
+          +        }
+          +        try fm.createDirectory(at: probeDir, withIntermediateDirectories: true)
+          +        try data.write(to: probeFile, options: .atomic)
+          +        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: probeFile.path)
+          +        UserDefaults.standard.removeObject(forKey: probeKey)
+          +    }
+          +    static func verifyProbe() throws {
+          +        let host = try identity()
+          +        guard let signed = try HostSignedMachO.identity(of: probeFile), signed.team == host.team, signed.identifier == host.identifier else {
+          +            throw Failure.message("The test library is not signed by FlekDeck yet. Close BG3iOS, Force Sign it in FlekDeck, then reopen.")
+          +        }
+          +        // Test from the same data-container location class that BG3 will use, without
+          +        // modifying the signed bytes. iOS itself decides whether the load is allowed.
+          +        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+          +        let tmp = docs.appendingPathComponent("FlekSigningTest-\(UUID().uuidString).dylib")
+          +        try FileManager.default.copyItem(at: probeFile, to: tmp)
+          +        defer { try? FileManager.default.removeItem(at: tmp) }
+          +        guard let handle = dlopen(tmp.path, RTLD_NOW | RTLD_LOCAL) else {
+          +            let reason = dlerror().map { String(cString: $0) } ?? "unknown error"
+          +            throw Failure.message("iOS rejected the FlekDeck-signed library: \(reason). The game was not downloaded or changed.")
+          +        }
+          +        defer { dlclose(handle) }
+          +        guard let p = dlsym(handle, "bg3_flek_signing_probe") else {
+          +            throw Failure.message("The signing test could not find its function.")
+          +        }
+          +        typealias Probe = @convention(c) () -> UInt32
+          +        guard unsafeBitCast(p, to: Probe.self)() == 0x42473346, let stamp = probeStamp else {
+          +            throw Failure.message("The signing test did not return the expected result.")
+          +        }
+          +        UserDefaults.standard.set(stamp, forKey: probeKey)
+          +        try? FileManager.default.removeItem(at: probeDir)
+          +    }
+          +
+          +    static func pending(stamp: String) -> Bool {
+          +        guard isGuest, let data = try? Data(contentsOf: manifestFile),
+          +              let manifest = try? JSONDecoder().decode(Manifest.self, from: data) else { return false }
+          +        return manifest.stamp == stamp && !manifest.paths.isEmpty
+          +    }
+          +
+          +    // Only known game-code paths are accepted; no paths outside the guest's own game bundle.
+          +    static func allowed(_ path: String) -> Bool {
+          +        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+          +        return parts.count >= 3 && parts[0] == "Contents" && (parts[1] == "MacOS" || parts[1] == "Frameworks") &&
+          +            parts.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." && !$0.hasPrefix(".") }
+          +    }
+          +
+          +    static func stage(app: URL, shims: URL, stamp: String, log: @escaping (String) -> Void) throws {
+          +        let fm = FileManager.default
+          +        guard isGuest else { throw Failure.message("FlekDeck signing requires a guest app.") }
+          +        _ = try identity()
+          +        // Use the existing conversion and shim logic, but no local signing identity.
+          +        // The prepared marker is written only after the host has genuinely signed the game.
+          +        try AppPreparer(app: app, shims: shims, identity: nil, log: log).prepare()
+          +        if fm.fileExists(atPath: stageDir.path) { try fm.removeItem(at: stageDir) }
+          +        try fm.createDirectory(at: stageDir, withIntermediateDirectories: true)
+          +        var paths: [String] = []
+          +        for folder in ["Contents/MacOS", "Contents/Frameworks"] {
+          +            let root = app.appendingPathComponent(folder)
+          +            guard let walker = fm.enumerator(at: root, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else {
+          +                throw Failure.message("Could not enumerate \(folder).")
+          +            }
+          +            for case let file as URL in walker {
+          +                let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+          +                guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+          +                let handle = try FileHandle(forReadingFrom: file)
+          +                let head = try handle.read(upToCount: 4) ?? Data()
+          +                try handle.close()
+          +                guard head == Data([0xcf,0xfa,0xed,0xfe]) else { continue }
+          +                let rel = String(file.standardizedFileURL.path.dropFirst(app.standardizedFileURL.path.count + 1))
+          +                guard allowed(rel) else { throw Failure.message("Unexpected code path: \(rel)") }
+          +                let dest = stageDir.appendingPathComponent(rel)
+          +                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+          +                try fm.copyItem(at: file, to: dest)
+          +                paths.append(rel)
+          +            }
+          +        }
+          +        guard paths.contains(where: { $0.hasPrefix("Contents/MacOS/") }),
+          +              paths.contains(where: { $0.hasSuffix("/libsteam_api.dylib") }) else { throw Failure.message("Game code staging incomplete.") }
+          +        try JSONEncoder().encode(Manifest(stamp: stamp, paths: paths.sorted())).write(to: manifestFile, options: .atomic)
+          +        log("FlekDeck: staged \(paths.count) game binaries for Force Sign")
+          +    }
+          +
+          +    static func installSigned(app: URL, stamp: String, log: @escaping (String) -> Void) throws {
+          +        let fm = FileManager.default
+          +        let host = try identity()
+          +        let manifest = try JSONDecoder().decode(Manifest.self, from: Data(contentsOf: manifestFile))
+          +        guard manifest.stamp == stamp, !manifest.paths.isEmpty,
+          +              Set(manifest.paths).count == manifest.paths.count, manifest.paths.allSatisfy(allowed) else {
+          +            throw Failure.message("Staged game code is stale or invalid. Prepare it again.")
+          +        }
+          +        // Check EVERY signature before replacing any code. A partial/failed signing
+          +        // never enables Play. The host's code directory identifier/team must match.
+          +        for path in manifest.paths {
+          +            let signed = stageDir.appendingPathComponent(path)
+          +            let values = try signed.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+          +            guard values.isRegularFile == true, values.isSymbolicLink != true,
+          +                  let info = try HostSignedMachO.identity(of: signed), info == host else {
+          +                throw Failure.message("FlekDeck has not signed all the game files yet (\(signed.lastPathComponent)). Close BG3iOS and use Force Sign.")
+          +            }
+          +        }
+          +        for path in manifest.paths {
+          +            let signed = stageDir.appendingPathComponent(path), dest = app.appendingPathComponent(path)
+          +            try Data(contentsOf: signed, options: [.mappedIfSafe]).write(to: dest, options: .atomic)
+          +            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dest.path)
+          +        }
+          +        log("FlekDeck: verified and installed \(manifest.paths.count) host-signed game binaries")
+          +    }
+          +    static func removeStage() { try? FileManager.default.removeItem(at: stageDir) }
+          +}
+          diff --git a/lab/Sources/MacportLab/HomeView.swift b/lab/Sources/MacportLab/HomeView.swift
+          index f1aa2ef..69f59d1 100644
+          --- a/lab/Sources/MacportLab/HomeView.swift
+          +++ b/lab/Sources/MacportLab/HomeView.swift
+          @@ -99,13 +99,36 @@ struct HomeView: View {
+                               Text("Saves stay on this iPhone and in Steam Cloud.")
+                           }
+                       }
+          -            Section {
+          -                Button { choosingCertificate = true } label: {
+          -                    LabeledContent("Signing Certificate", value: certificateText)
+          +            if FlekDeckSigning.isGuest {
+          +                Section {
+          +                    if steam.flekProbeReady {
+          +                        Label("Signing test passed", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+          +                    } else if steam.flekProbePending {
+          +                        Button("Verify FlekDeck Signing") { steam.verifyFlekProbe() }
+          +                            .disabled(steam.busy != nil)
+          +                        Text("Close BG3iOS. In FlekDeck, open BG3iOS App Settings → Force Sign. Reopen BG3iOS, then tap Verify FlekDeck Signing.")
+          +                            .font(.footnote)
+          +                        Button("Stage Test Again") { steam.stageFlekProbe() }.disabled(steam.busy != nil)
+          +                    } else {
+          +                        Button("Stage Small Signing Test") { steam.stageFlekProbe() }.disabled(steam.busy != nil)
+          +                    }
+          +                    if !steam.flekSigningMessage.isEmpty {
+          +                        Text(steam.flekSigningMessage).font(.footnote).foregroundStyle(.secondary)
+          +                    }
+          +                } header: {
+          +                    Text("FlekDeck Signing")
+          +                } footer: {
+          +                    Text("No certificate import. FlekDeck signs with its own certificate. The small test checks whether iOS accepts that signature before downloading the game.")
+          +                }
+          +            } else {
+          +                Section {
+          +                    Button { choosingCertificate = true } label: {
+          +                        LabeledContent("Signing Certificate", value: certificateText)
+          +                    }
+          +                } footer: {
+          +                    Text("Required to play. BG3iOS signs the game on this iPhone with the same certificate AltStore or SideStore "
+          +                         + "used to install BG3iOS: tap Signing Certificate and get it from the store you used.")
+                           }
+          -            } footer: {
+          -                Text("Required to play. BG3iOS signs the game on this iPhone with the same certificate AltStore or SideStore "
+          -                     + "used to install BG3iOS: tap Signing Certificate and get it from the store you used.")
+                       }
+                       if let account = steam.account.account {
+                           Section("Steam Account") {
+          @@ -229,7 +252,17 @@ struct HomeView: View {
+                   }
+                   switch steam.owned {
+                   case nil:
+          -            HStack { ProgressView(); Text("Checking your Steam library…").foregroundStyle(.secondary) }
+          +            if let error = steam.libraryError {
+          +                Text(error).foregroundStyle(.orange)
+          +                Button("Retry Steam Library") { Task { await steam.refreshLibrary() } }
+          +                    .disabled(steam.libraryChecking)
+          +            } else {
+          +                HStack { ProgressView(); Text("Checking your Steam library…").foregroundStyle(.secondary) }
+          +                if steam.librarySlow {
+          +                    Text("Steam is taking longer than expected. See steam.log in Files → On My iPhone → BG3iOS.")
+          +                        .foregroundStyle(.orange)
+          +                }
+          +            }
+                   case false?:
+                       Label("Baldur's Gate 3 is not in this Steam library. A Steam license is required to play.",
+                             systemImage: "xmark.octagon").foregroundStyle(.red)
+          @@ -238,7 +271,10 @@ struct HomeView: View {
+                       case .unknown:
+                           ProgressView()
+                       case .notInstalled:
+          -                if steam.downloadPaused {
+          +                if FlekDeckSigning.isGuest && !steam.flekProbeReady {
+          +                    Text("Complete the FlekDeck Signing test below before downloading 156 GB.")
+          +                        .foregroundStyle(.secondary)
+          +                } else if steam.downloadPaused {
+                               primaryButton("Resume Download", systemImage: "arrow.down.circle") { steam.install() }
+                               Text("The download continues from where it stopped.").font(.footnote).foregroundStyle(.secondary)
+                               Button("Delete Download", role: .destructive) { confirmDiscard = true }
+          @@ -259,7 +295,18 @@ struct HomeView: View {
+                           Text("Files are checked against Steam's manifests; only the ones that differ are downloaded.")
+                               .font(.footnote).foregroundStyle(.secondary)
+                       case .installed:
+          -                primaryButton("Prepare for iPhone", systemImage: "hammer") { steam.prepare() }
+          +                if FlekDeckSigning.isGuest && !steam.flekProbeReady {
+          +                    Text("Complete the FlekDeck Signing test below.")
+          +                        .foregroundStyle(.secondary)
+          +                } else {
+          +                    primaryButton("Prepare for iPhone", systemImage: "hammer") { steam.prepare() }
+          +                }
+          +            case .flekAwaitingSigning:
+          +                Text("Game code staged. Close BG3iOS, then open BG3iOS App Settings in FlekDeck and choose Force Sign. Reopen here to finish.")
+          +                    .foregroundStyle(.secondary)
+          +                primaryButton("Finish FlekDeck Preparation", systemImage: "checkmark.seal") { steam.finishFlekPreparation() }
+          +                    .disabled(!steam.flekProbeReady)
+          +                Button("Stage Game Code Again") { steam.prepare() }.disabled(!steam.flekProbeReady)
+                       case .ready:
+                           VStack(alignment: .leading, spacing: 8) {
+                               // Две кнопки рядом, одной ширины. У каждой свой стиль кнопки — тогда в List нажатие строки не
+          @@ -386,6 +433,7 @@ struct HomeView: View {
+               }
+           
+               private func refreshCertificate() {
+          +        guard !FlekDeckSigning.isGuest else { return }
+                   certificateText = CertificateStore.identity.map { "team \($0.teamID)" } ?? "Not set — tap to get"
+               }
+           }
+          diff --git a/lab/Sources/MacportLab/MacRunner.swift b/lab/Sources/MacportLab/MacRunner.swift
+          index bfd5f05..919a157 100644
+          --- a/lab/Sources/MacportLab/MacRunner.swift
+          +++ b/lab/Sources/MacportLab/MacRunner.swift
+          @@ -104,6 +104,7 @@ enum MacRunner {
+                       // Строка статистики: видна с --fps или если её оставили включённой; три пальца — показать/спрятать.
+                       let noGamepad = ProcessInfo.processInfo.arguments.contains("--no-gamepad")
+                       FPSOverlay.shared.start(visible: fps, gestureOnGameWindow: noGamepad)
+          +            AchievementRuntime.shared.startOverlay()
+                       // Экранный геймпад — всегда (без него в BG3 не повернуть камеру), а если играют подключённым контроллером
+                       // (Controls.mode), — без кнопок, пока контроллер подключён. --no-gamepad — без него совсем, тогда касания
+                       // идут в игру мышью напрямую.
+          diff --git a/lab/Sources/MacportLab/SteamCenter.swift b/lab/Sources/MacportLab/SteamCenter.swift
+          index f893b63..d75b1dd 100644
+          --- a/lab/Sources/MacportLab/SteamCenter.swift
+          +++ b/lab/Sources/MacportLab/SteamCenter.swift
+          @@ -22,7 +22,7 @@ final class SteamCenter: ObservableObject {
+               static let legacyName = "Baldur's Gate 3"  // копия, перенесённая с Mac: Documents/MacApps/<имя>.app
+           
+               enum GameState: Equatable {
+          -        case unknown, notInstalled, legacyCopy, installed, ready
+          +        case unknown, notInstalled, legacyCopy, installed, flekAwaitingSigning, ready
+               }
+           
+               enum SignInStep: Equatable {
+          @@ -32,7 +32,13 @@ final class SteamCenter: ObservableObject {
+               @Published var account: SteamService.AccountState = .unknown
+               @Published var persona: String?
+               @Published var owned: Bool?
+          +    @Published var libraryError: String?
+          +    @Published var libraryChecking = false
+          +    @Published var librarySlow = false
+               @Published var game: GameState = .unknown
+          +    @Published var flekProbeReady = FlekDeckSigning.probePassed
+          +    @Published var flekProbePending = FlekDeckSigning.probeStaged
+          +    @Published var flekSigningMessage = ""
+               @Published var busy: String?          // что сейчас делается (скачивание, проверка, подготовка)
+               @Published var progress: Double?      // 0…1
+               @Published var detail = ""            // последняя строка хода
+          @@ -75,7 +81,42 @@ final class SteamCenter: ObservableObject {
+                   for folder in [layout.gamesRoot, layout.stagingRoot] { Self.excludeFromBackup(folder) }
+                   let file = SteamLogFile(url: documents.appendingPathComponent("steam.log"))
+                   log = Logger(verbose: false) { file.write($0) }
+          -        let session = SteamSession(store: KeychainSecretStore(service: "com.redpax.macport.steam"), log: log)
+          +        // Recovery: reset only Steam credentials and library metadata before constructing the client.
+          +        let recoveryStore = KeychainSecretStore(service: "com.redpax.macport.steam.recovery1")
+          +        let recoveryKey = "MacportSteamRecovery1Completed"
+          +        if !UserDefaults.standard.bool(forKey: recoveryKey) {
+          +            log.info("recovery", "Starting one-time Steam reset")
+          +            let oldStore = KeychainSecretStore(service: "com.redpax.macport.steam")
+          +            var recoveryStoreCleared = true
+          +            for store in [oldStore, recoveryStore] {
+          +                for key in [SecretKeys.session, SecretKeys.machineID] {
+          +                    do {
+          +                        try store.delete(key)
+          +                        if try store.read(key) == nil {
+          +                            log.info("recovery", "Cleared Steam key: \(key) in \(store.service)")
+          +                        } else {
+          +                            if store.service == recoveryStore.service { recoveryStoreCleared = false }
+          +                            log.warn("recovery", "Steam key remains in \(store.service)")
+          +                        }
+          +                    } catch {
+          +                        if store.service == recoveryStore.service { recoveryStoreCleared = false }
+          +                        log.warn("recovery", "Keychain reset failed: \(error)")
+          +                    }
+          +                }
+          +            }
+          +            let state = layout.stateRoot.appendingPathComponent("steam")
+          +            for name in ["service.json", "steam-games.json", "steam-owned-apps.json", "steam-game-profiles.json", "steam-stats"] {
+          +                let url = state.appendingPathComponent(name)
+          +                if fm.fileExists(atPath: url.path) {
+          +                    do { try fm.removeItem(at: url); log.info("recovery", "Removed \(name)") }
+          +                    catch { log.warn("recovery", "Could not remove \(name): \(error)") }
+          +                }
+          +            }
+          +            UserDefaults.standard.removeObject(forKey: Self.downloadWantedKey)
+          +            if recoveryStoreCleared { UserDefaults.standard.set(true, forKey: recoveryKey) }
+          +            log.info("recovery", "Steam reset finished; signing certificate, game data and cloud saves untouched")
+          +        }
+          +        let session = SteamSession(store: recoveryStore, log: log)
+                   service = SteamService(backend: session, log: log, stateDirectory: layout.stateRoot.appendingPathComponent("steam"))
+                   let service = service
+                   Task { @MainActor in
+          @@ -108,11 +149,13 @@ final class SteamCenter: ObservableObject {
+                   NotificationCenter.default.addObserver(forName: CertificateStore.changed, object: nil, queue: .main) { _ in
+                       Task { @MainActor in
+                           let center = SteamCenter.shared
+          -                if center.receipt != nil, CertificateStore.identity != nil { center.prepare() }
+          +                if !FlekDeckSigning.isGuest, center.receipt != nil, CertificateStore.identity != nil { center.prepare() }
+                       }
+                   }
+                   Task { @MainActor in
+          -            await service.restoreIfPossible()
+          +            self.log.info("recovery", "Steam restore starting")
+          +            let state = await service.restoreIfPossible()
+          +            self.log.info("recovery", "Steam restore finished; account present: \(state.account != nil)")
+                       self.refreshGame()
+                   }
+                   let staging = layout.stagingRoot
+          @@ -145,7 +188,15 @@ final class SteamCenter: ObservableObject {
+               var preparedMarker: URL? { gameFolder?.appendingPathComponent(".macport-prepared") }
+               // Содержимое метки: сборка игры из Steam и отпечаток заменителей в бандле. Подготовка кладёт заменители в игру
+               // один раз, а новая версия BG3iOS могла привезти другие (например, MPMetal) — по метке видно, что пора заново.
+          -    var preparedStamp: String { (receipt?.buildID.map(String.init) ?? "") + " shims " + Self.shimsFingerprint }
+          +    var preparedStamp: String {
+          +        let build = receipt?.buildID.map(String.init) ?? ""
+          +        // Force Sign can change CMS bytes in the shims without changing their code.
+          +        // Bump this explicit preview revision when shipping changed game shims.
+          +        if FlekDeckSigning.isGuest {
+          +            return build + " flek-preview-1 " + (FlekDeckSigning.probeStamp ?? "no-host")
+          +        }
+          +        return build + " shims " + Self.shimsFingerprint
+          +    }
+           
+               static let shimsFingerprint: String = {
+                   guard let dir = Bundle.main.url(forResource: "shims", withExtension: nil),
+          @@ -174,7 +225,14 @@ final class SteamCenter: ObservableObject {
+                   let fm = FileManager.default
+                   downloadPaused = receipt == nil && hasDownloadedChunks()
+                   if receipt != nil {
+          -            game = preparedMarker.map { fm.fileExists(atPath: $0.path) } == true ? .ready : .installed
+          +            if FlekDeckSigning.isGuest {
+          +                let marker = preparedMarker.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+          +                if flekProbeReady && marker == preparedStamp { game = .ready }
+          +                else if FlekDeckSigning.pending(stamp: preparedStamp) { game = .flekAwaitingSigning }
+          +                else { game = .installed }
+          +            } else {
+          +                game = preparedMarker.map { fm.fileExists(atPath: $0.path) } == true ? .ready : .installed
+          +            }
+                   } else {
+                       #if MACPORT_DEVELOPER
+                       game = fm.fileExists(atPath: legacyApp.path) ? .legacyCopy : .notInstalled
+          @@ -263,11 +321,37 @@ final class SteamCenter: ObservableObject {
+               }
+           
+               func refreshLibrary() async {
+          -        persona = try? await service.backend.personaName()
+          -        if let games = try? await service.ownedGames(refresh: owned == nil) {
+          -            owned = games.contains { $0.info.appID == Self.bg3 }
+          -        } else if let cached = await service.cachedGames() {
+          -            owned = cached.games.contains { $0.info.appID == Self.bg3 }  // без связи — последний список аккаунта
+          +        guard !libraryChecking else { return }
+          +        libraryChecking = true
+          +        libraryError = nil
+          +        librarySlow = false
+          +        defer { libraryChecking = false; librarySlow = false }
+          +        let watchdog = Task { @MainActor in
+          +            do { try await Task.sleep(for: .seconds(75)) } catch { return }
+          +            guard !Task.isCancelled, self.libraryChecking else { return }
+          +            self.librarySlow = true
+          +            self.log.warn("recovery", "Library request still running after 75 seconds")
+          +        }
+          +        defer { watchdog.cancel() }
+          +        log.info("recovery", "Library check starting")
+          +        do {
+          +            persona = try await service.backend.personaName()
+          +            log.info("recovery", "Persona request finished")
+          +        } catch {
+          +            log.warn("recovery", "Persona request failed: \(error)")
+          +        }
+          +        do {
+          +            owned = try await service.ownsApp(Self.bg3, refresh: owned == nil)
+          +            log.info("recovery", "Library check completed; BG3 ownership: \(owned == true)")
+          +        } catch {
+          +            log.warn("recovery", "Library check failed: \(error)")
+          +            if let cached = await service.cachedAppOwnership(Self.bg3) {
+          +                owned = cached
+          +                log.info("recovery", "Using cached ownership result")
+          +            } else {
+          +                owned = nil
+          +                libraryError = "Steam library check failed. Retry or share steam.log from Files."
+          +            }
+                   }
+                   refreshGame()
+                   if case .signedIn = account, game == .ready, cloud == .idle { await syncSaves() }  // при запуске приложения
+          @@ -384,6 +468,10 @@ final class SteamCenter: ObservableObject {
+           
+               // Скачать или докачать: начатая загрузка продолжается с того же места (stage и журнал на диске).
+               func install() {
+          +        guard !FlekDeckSigning.isGuest || flekProbeReady else {
+          +            flekSigningMessage = "Complete the small FlekDeck signing test before downloading the game."
+          +            return
+          +        }
+                   let request = TitleInstaller.Request(appID: Self.bg3, selection: .init(language: language, platform: "macos"))
+                   wantsDownload = true
+                   run(Self.downloading) { center in
+          @@ -490,6 +578,52 @@ final class SteamCenter: ObservableObject {
+                   run("Preparing for iPhone") { center in try await center.prepareNow() }
+               }
+           
+          +    func stageFlekProbe() {
+          +        guard busy == nil else { return }
+          +        do {
+          +            try FlekDeckSigning.stageProbe()
+          +            flekProbeReady = false
+          +            flekProbePending = true
+          +            flekSigningMessage = "Test staged. Close BG3iOS, use Force Sign in FlekDeck's BG3iOS App Settings, then reopen."
+          +            say("FlekDeck signing test staged")
+          +        } catch {
+          +            flekSigningMessage = error.localizedDescription
+          +            say("FlekDeck signing test staging failed: \(error)")
+          +        }
+          +        refreshGame()
+          +    }
+          +
+          +    func verifyFlekProbe() {
+          +        guard busy == nil else { return }
+          +        do {
+          +            try FlekDeckSigning.verifyProbe()
+          +            flekProbeReady = true
+          +            flekProbePending = false
+          +            flekSigningMessage = "Signing test passed. iOS loaded the library signed by FlekDeck. You can download or prepare the game."
+          +            say("FlekDeck signing probe passed")
+          +        } catch {
+          +            flekSigningMessage = error.localizedDescription
+          +            say("FlekDeck signing probe failed: \(error)")
+          +        }
+          +        refreshGame()
+          +        if flekProbeReady { resumeDownloadIfWanted() }
+          +    }
+          +
+          +    func finishFlekPreparation() {
+          +        run("Verifying FlekDeck signatures") { center in
+          +            guard center.flekProbeReady, let app = center.appURL, let marker = center.preparedMarker else {
+          +                throw FlekDeckSigning.Failure.message("Complete the signing test first.")
+          +            }
+          +            let stamp = center.preparedStamp
+          +            try await Task.detached(priority: .userInitiated) {
+          +                try FlekDeckSigning.installSigned(app: app, stamp: stamp, log: { center.say($0) })
+          +            }.value
+          +            try Data(stamp.utf8).write(to: marker, options: .atomic)
+          +            FlekDeckSigning.removeStage()
+          +            center.say("FlekDeck-signed game prepared. Ready to play.")
+          +        }
+          +    }
+          +
+               // Перед Play: игру готовила другая версия приложения — подготовить заново (несколько секунд: AppPreparer
+               // повторно безопасен, уже переделанные файлы только переподписываются). false — не вышло, причина — в detail.
+               func prepareIfStale() async -> Bool {
+          @@ -504,6 +638,20 @@ final class SteamCenter: ObservableObject {
+               private func prepareNow() async throws {
+                   guard let app = appURL, let marker = preparedMarker else { throw SteamError.notFound("the game is not installed") }
+                   busy = "Preparing for iPhone"
+          +        if FlekDeckSigning.isGuest {
+          +            guard flekProbeReady else { throw FlekDeckSigning.Failure.message("Complete the FlekDeck signing test first.") }
+          +            guard let shims = Bundle.main.url(forResource: "shims", withExtension: nil) else {
+          +                throw SteamError.notFound("the app has no shims")
+          +            }
+          +            // No identity, no .p12, and no ready marker until FlekDeck signs the staged code.
+          +            try? FileManager.default.removeItem(at: marker)
+          +            let stamp = preparedStamp
+          +            try await Task.detached(priority: .userInitiated) {
+          +                try FlekDeckSigning.stage(app: app, shims: shims, stamp: stamp, log: { self.say($0) })
+          +            }.value
+          +            say("Game code staged. Close BG3iOS, Force Sign it in FlekDeck, then reopen and finish preparation.")
+          +            return
+          +        }
+                   #if MACPORT_DEVELOPER
+                   let fallback = Self.testIdentity()
+                   #else
+          @@ -564,6 +712,7 @@ final class SteamCenter: ObservableObject {
+                       try await Task.detached(priority: .userInitiated) {
+                           try installer.uninstall(installDir: r.installDir, appID: appID)
+                       }.value
+          +            if FlekDeckSigning.isGuest { FlekDeckSigning.removeStage() }
+                       center.cloud = .idle
+                       center.say(String(format: "Baldur's Gate 3 was deleted from this iPhone: %.0f GB freed.", Double(r.bytes) / 1e9))
+                   }
+          @@ -596,6 +745,19 @@ final class SteamCenter: ObservableObject {
+                       await sync.value
+                       timeout.cancel()
+                   }
+          +        // Achievements have their own short, non-fatal deadline and account-scoped journal.
+          +        let online: Bool
+          +        if case .signedIn = account { online = true } else { online = false }
+          +        let achievements = Task { @MainActor in
+          +            await AchievementRuntime.shared.prepare(service: service, root: layout.stateRoot,
+          +                                                     online: online, language: language, log: log)
+          +        }
+          +        let deadline = Task {
+          +            do { try await Task.sleep(for: .seconds(12)) } catch { return }
+          +            achievements.cancel()
+          +        }
+          +        await achievements.value
+          +        deadline.cancel()
+                   await service.backend.disconnect()
+               }
+           }
+          diff --git a/shims/FlekSigningProbe.c b/shims/FlekSigningProbe.c
+          new file mode 100644
+          index 0000000..2baf057
+          --- /dev/null
+          +++ b/shims/FlekSigningProbe.c
+          @@ -0,0 +1,6 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +// A tiny harmless library to test the host's normal signing and library validation.
+          +#include <stdint.h>
+          +__attribute__((visibility("default"))) uint32_t bg3_flek_signing_probe(void) {
+          +    return UINT32_C(0x42473346);
+          +}
+          diff --git a/shims/MPSteam.cpp b/shims/MPSteam.cpp
+          index 85b75b1..1cd06ba 100644
+          --- a/shims/MPSteam.cpp
+          +++ b/shims/MPSteam.cpp
+          @@ -5,6 +5,8 @@
+           // один раз пишет в stderr «интерфейс, слот N» и возвращает 0. По журналу видно, какие методы игре
+           // нужны, и нужные получают настоящую реализацию (override).
+           
+          +#include "MPSteamAchievements.hpp"
+          +
+           #include <array>
+           #include <cstdint>
+           #include <cstdio>
+          @@ -57,6 +59,11 @@ Probe *probe(const char *version)
+               p->name = name;
+               auto *vtable = new void *[kSlots];
+               std::copy(probe_table().begin(), probe_table().end(), vtable);
+          +    achievements::install(name, vtable);
+          +    // The game must see the real paired account when matching UserStatsReceived.
+          +    if (name == "SteamUser019" || name == "SteamUser020" || name == "SteamUser021" ||
+          +        name == "SteamUser022" || name == "SteamUser023")
+          +        vtable[2] = reinterpret_cast<void *>(&achievements::userID);
+               p->vtable = vtable;
+               probes[name] = p;
+               fprintf(stderr, "MPSteam: интерфейс %s\n", name.c_str());
+          @@ -73,10 +80,10 @@ bool SteamAPI_Init() { fprintf(stderr, "MPSteam: SteamAPI_Init\n"); return true;
+           bool SteamAPI_RestartAppIfNecessary(uint32_t app) { return false; }
+           bool SteamAPI_IsSteamRunning() { return true; }
+           int32_t SteamAPI_GetHSteamUser() { return 1; }
+          -void SteamAPI_RunCallbacks() {}
+          +void SteamAPI_RunCallbacks() { achievements::runCallbacks(); }
+           void SteamAPI_Shutdown() {}
+          -void SteamAPI_RegisterCallback(void *callback, int id) { fprintf(stderr, "MPSteam: callback %d\n", id); }
+          -void SteamAPI_UnregisterCallback(void *callback) {}
+          +void SteamAPI_RegisterCallback(void *callback, int id) { fprintf(stderr, "MPSteam: callback %d\n", id); achievements::registerCallback(callback, id); }
+          +void SteamAPI_UnregisterCallback(void *callback) { achievements::unregisterCallback(callback); }
+           void SteamAPI_RegisterCallResult(void *callback, uint64_t call) {}
+           void SteamAPI_UnregisterCallResult(void *callback, uint64_t call) {}
+           
+          diff --git a/shims/MPSteamAchievements.hpp b/shims/MPSteamAchievements.hpp
+          new file mode 100644
+          index 0000000..e94e902
+          --- /dev/null
+          +++ b/shims/MPSteamAchievements.hpp
+          @@ -0,0 +1,285 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +// Local, account-bound achievement support for the SteamUserStats compatibility shim.
+          +// Only the game's SetAchievement + StoreStats calls create journal entries.
+          +#pragma once
+          +
+          +#include <algorithm>
+          +#include <array>
+          +#include <cstdint>
+          +#include <cstdio>
+          +#include <cstdlib>
+          +#include <cstring>
+          +#include <ctime>
+          +#include <fstream>
+          +#include <map>
+          +#include <mutex>
+          +#include <set>
+          +#include <sstream>
+          +#include <string>
+          +#include <vector>
+          +#include <fcntl.h>
+          +#include <unistd.h>
+          +
+          +namespace achievements {
+          +constexpr uint64_t appID = 1086940;
+          +constexpr int received = 1101, stored = 1102, unlocked = 1103;
+          +struct Entry { uint32_t time = 0; bool earned = false; };
+          +struct Event { int id; std::string name; };
+          +struct Callback {
+          +    virtual void run(void *) = 0;
+          +    virtual void runResult(void *, bool, uint64_t) = 0;
+          +    virtual int size() = 0;
+          +    uint8_t flags;
+          +    int id;
+          +};
+          +
+          +inline std::recursive_mutex mutex;
+          +inline std::map<std::string, Entry> entries;
+          +inline std::map<std::string, uint32_t> stats;
+          +inline std::set<std::string> pending, statChanges;
+          +inline std::map<Callback *, int> callbacks;
+          +inline std::vector<Event> events;
+          +inline std::string journal;
+          +inline uint64_t steamID = 0;
+          +inline bool initialized = false, schemaKnown = false, automaticReady = false;
+          +
+          +inline bool valid(const char *s) {
+          +    if (!s || !*s) return false;
+          +    size_t n = strnlen(s, 128);
+          +    if (n == 128) return false;
+          +    for (size_t i=0; i<n; ++i) if (static_cast<unsigned char>(s[i]) < 32 || s[i] == 127) return false;
+          +    return true;
+          +}
+          +
+          +inline void readRows(const std::string &path, bool seed) {
+          +    std::ifstream f(path);
+          +    std::string line;
+          +    while (std::getline(f, line)) {
+          +        if (f.eof()) break; // ignore an incomplete trailing row
+          +        std::istringstream row(line);
+          +        std::string kind, name, value;
+          +        if (!std::getline(row,kind,'\t') || !std::getline(row,name,'\t') ||
+          +            !std::getline(row,value,'\t') || !valid(name.c_str())) continue;
+          +        char *end = nullptr;
+          +        unsigned long long v = strtoull(value.c_str(), &end, 10);
+          +        if (!end || *end || v > UINT32_MAX) continue;
+          +        if (kind=="K" && seed) { schemaKnown=true; entries.try_emplace(name); }
+          +        else if (kind=="A") entries[name] = Entry{static_cast<uint32_t>(v), true};
+          +        else if (kind=="S") stats[name] = static_cast<uint32_t>(v);
+          +    }
+          +}
+          +
+          +inline bool initialize() {
+          +    if (!initialized) {
+          +        initialized = true;
+          +        const char *j = getenv("MP_ACHIEVEMENT_JOURNAL");
+          +        const char *s = getenv("MP_ACHIEVEMENT_SEED");
+          +        const char *id = getenv("MP_ACHIEVEMENT_STEAM_ID");
+          +        if (j && s && id) {
+          +            steamID = strtoull(id, nullptr, 10);
+          +            if (steamID) {
+          +                journal = j;
+          +                readRows(s, true);
+          +                readRows(journal, false);
+          +                fprintf(stderr, "MPSteam achievements: configured (%zu known/local)\n", entries.size());
+          +            }
+          +        }
+          +    }
+          +    return !journal.empty();
+          +}
+          +
+          +inline bool append(const std::string &line) {
+          +    int fd = open(journal.c_str(), O_RDWR | O_CREAT | O_APPEND, 0600);
+          +    if (fd < 0) return false;
+          +    // If a previous process was killed in the middle of a write, discard only its partial tail.
+          +    off_t end=lseek(fd,0,SEEK_END);
+          +    if (end<0) { close(fd); return false; }
+          +    off_t pos=end;
+          +    char c=0;
+          +    while (pos>0) {
+          +        if (pread(fd,&c,1,pos-1)!=1) { close(fd); return false; }
+          +        if (c=='\n') break;
+          +        --pos;
+          +    }
+          +    if (pos!=end && ftruncate(fd,pos)!=0) { close(fd); return false; }
+          +    const auto n = write(fd, line.data(), line.size());
+          +    bool ok = n == static_cast<ssize_t>(line.size());
+          +    if (ok && fsync(fd) != 0) ok = false;
+          +    close(fd);
+          +    return ok;
+          +}
+          +
+          +inline bool accepted(const char *name) {
+          +    return valid(name) && (!schemaKnown || entries.count(name));
+          +}
+          +
+          +inline bool request(void *) {
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    if (!initialize()) return false;
+          +    events.push_back({received,{}});
+          +    fprintf(stderr,"MPSteam achievements: RequestCurrentStats\n");
+          +    return true;
+          +}
+          +inline bool get(void *, const char *name, bool *out) {
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    if (!out || !initialize() || !accepted(name)) return false;
+          +    const auto it = entries.find(name);
+          +    *out = pending.count(name) || (it != entries.end() && it->second.earned);
+          +    return true;
+          +}
+          +inline bool getTime(void *self, const char *name, bool *out, uint32_t *time) {
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    if (!time || !get(self,name,out)) return false;
+          +    const auto it=entries.find(name);
+          +    *time = it==entries.end() ? 0 : it->second.time;
+          +    return true;
+          +}
+          +inline bool set(void *, const char *name) {
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    if (!initialize() || !accepted(name)) {
+          +        if (valid(name)) fprintf(stderr,"MPSteam achievements: rejected unknown %s\n",name);
+          +        return false;
+          +    }
+          +    if (entries[name].earned) return true;
+          +    if (pending.insert(name).second) fprintf(stderr,"MPSteam achievements: SetAchievement %s\n",name);
+          +    return true;
+          +}
+          +// Never clear prior Steam/account progress. A not-yet-committed game call can be cancelled.
+          +inline bool clear(void *, const char *name) {
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    if (!initialize() || !accepted(name) || entries[name].earned) return false;
+          +    pending.erase(name);
+          +    return true;
+          +}
+          +inline bool getInt(void *, const char *name, int32_t *out) {
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    if (!out || !initialize() || !valid(name)) return false;
+          +    auto i=stats.find(name);
+          +    if (i==stats.end()) return false;
+          +    memcpy(out,&i->second,4); return true;
+          +}
+          +inline bool getFloat(void *self, const char *name, float *out) {
+          +    int32_t bits;
+          +    if (!out || !getInt(self,name,&bits)) return false;
+          +    memcpy(out,&bits,4); return true;
+          +}
+          +inline bool setInt(void *, const char *name, int32_t value) {
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    if (!initialize() || !valid(name)) return false;
+          +    uint32_t bits; memcpy(&bits,&value,4);
+          +    auto i=stats.find(name);
+          +    if (i==stats.end() || i->second!=bits) { stats[name]=bits; statChanges.insert(name); }
+          +    return true;
+          +}
+          +inline bool setFloat(void *self, const char *name, float value) {
+          +    int32_t bits; memcpy(&bits,&value,4); return setInt(self,name,bits);
+          +}
+          +inline bool store(void *) {
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    if (!initialize()) return false;
+          +    bool ok=true;
+          +    const auto t=static_cast<uint32_t>(std::time(nullptr));
+          +    for (auto i=pending.begin(); i!=pending.end();) {
+          +        if (!append("A\t"+*i+"\t"+std::to_string(t)+"\n")) { ok=false; ++i; continue; }
+          +        entries[*i]=Entry{t,true};
+          +        events.push_back({unlocked,*i});
+          +        fprintf(stderr,"MPSteam achievements: StoreStats committed %s\n",i->c_str());
+          +        i=pending.erase(i);
+          +    }
+          +    for (auto i=statChanges.begin(); i!=statChanges.end();) {
+          +        if (!append("S\t"+*i+"\t"+std::to_string(stats[*i])+"\n")) { ok=false; ++i; continue; }
+          +        i=statChanges.erase(i);
+          +    }
+          +    if (ok) events.push_back({stored,{}});
+          +    else fprintf(stderr,"MPSteam achievements: journal write failed\n");
+          +    return ok;
+          +}
+          +inline uint64_t userID(void *) {
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    return initialize() ? steamID : 0;
+          +}
+          +inline uint32_t count(void *) {
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    return initialize() ? static_cast<uint32_t>(entries.size()) : 0;
+          +}
+          +inline const char *nameAt(void *, uint32_t n) {
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    if (!initialize() || n>=entries.size()) return "";
+          +    auto i=entries.begin(); std::advance(i,n); return i->first.c_str();
+          +}
+          +
+          +inline void registerCallback(void *object,int id) {
+          +    if (!object || (id!=received && id!=stored && id!=unlocked)) return;
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    if (!initialize()) return;
+          +    auto *cb=static_cast<Callback *>(object);
+          +    callbacks[cb]=id;
+          +    cb->flags |= 1;
+          +    cb->id=id;
+          +    // SDK 1.61+ delivers stats readiness automatically.
+          +    if (id==received && automaticReady) events.push_back({received,{}});
+          +}
+          +inline void unregisterCallback(void *object) {
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    auto *cb=static_cast<Callback *>(object);
+          +    if (callbacks.erase(cb)) cb->flags &= ~1;
+          +}
+          +template<typename T> inline void put(std::array<uint8_t,152> &data,size_t offset,T value) {
+          +    memcpy(data.data()+offset,&value,sizeof(T));
+          +}
+          +inline void runCallbacks() {
+          +    std::lock_guard<std::recursive_mutex> g(mutex);
+          +    if (!initialize()) return;
+          +    std::vector<Event> batch; batch.swap(events);
+          +    for (auto &e:batch) {
+          +        std::vector<Callback *> targets;
+          +        for (auto &p:callbacks) if (p.second==e.id) targets.push_back(p.first);
+          +        for (auto *cb:targets) {
+          +            auto i=callbacks.find(cb);
+          +            if (i==callbacks.end() || i->second!=e.id) continue;
+          +            const int size=cb->size();
+          +            alignas(8) std::array<uint8_t,152> data{};
+          +            put(data,0,appID);
+          +            if (e.id==received && (size==20 || size==24)) {
+          +                put(data,8,int32_t(1)); put(data,size==20?12:16,steamID);
+          +            } else if (e.id==stored && (size==12 || size==16)) {
+          +                put(data,8,int32_t(1));
+          +            } else if (e.id==unlocked && (size==148 || size==152)) {
+          +                memcpy(data.data()+9,e.name.data(),std::min<size_t>(127,e.name.size()));
+          +            } else {
+          +                fprintf(stderr,"MPSteam achievements: callback %d unsupported size %d\n",e.id,size);
+          +                continue;
+          +            }
+          +            cb->run(data.data());
+          +        }
+          +    }
+          +}
+          +
+          +// SteamUserStats012 has RequestCurrentStats at slot 0; 013 removes it.
+          +// No overrides for unrecognized ABIs, so the existing probe remains the fallback.
+          +inline bool install(const std::string &version,void **table) {
+          +    const bool v12=version=="STEAMUSERSTATS_INTERFACE_VERSION012";
+          +    const bool v13=version=="STEAMUSERSTATS_INTERFACE_VERSION013";
+          +    if (!v12 && !v13) return false;
+          +    int o=v12?1:0;
+          +    if (v13) {
+          +        std::lock_guard<std::recursive_mutex> g(mutex);
+          +        automaticReady=true;
+          +        for (auto &p:callbacks) if (p.second==received) { events.push_back({received,{}}); break; }
+          +    }
+          +    if (v12) table[0]=reinterpret_cast<void *>(&request);
+          +    table[o+0]=reinterpret_cast<void *>(&getInt);
+          +    table[o+1]=reinterpret_cast<void *>(&getFloat);
+          +    table[o+2]=reinterpret_cast<void *>(&setInt);
+          +    table[o+3]=reinterpret_cast<void *>(&setFloat);
+          +    table[o+5]=reinterpret_cast<void *>(&get);
+          +    table[o+6]=reinterpret_cast<void *>(&set);
+          +    table[o+7]=reinterpret_cast<void *>(&clear);
+          +    table[o+8]=reinterpret_cast<void *>(&getTime);
+          +    table[o+9]=reinterpret_cast<void *>(&store);
+          +    table[o+13]=reinterpret_cast<void *>(&count);
+          +    table[o+14]=reinterpret_cast<void *>(&nameAt);
+          +    fprintf(stderr,"MPSteam achievements: installed %s\n",version.c_str());
+          +    return true;
+          +}
+          +} // namespace achievements
+          diff --git a/shims/build.sh b/shims/build.sh
+          index ac715b1..762d5bc 100644
+          --- a/shims/build.sh
+          +++ b/shims/build.sh
+          @@ -23,4 +23,9 @@ lib MPMetal MPMetal.m -framework Foundation -framework QuartzCore -framework UIK
+           # Замена libsteam_api.dylib игры: то же имя установки, что у оригинала.
+           xcrun -sdk iphoneos clang++ -arch arm64 -miphoneos-version-min=17.0 -dynamiclib -O2 -Wall -std=c++17 \
+               -install_name @rpath/libsteam_api.dylib MPSteam.cpp -o "$OUT/libsteam_api.dylib"
+          +# Store the harmless probe as base64 so the host does not sign it until the user
+          +# explicitly stages it and uses FlekDeck's ordinary Force Sign workflow.
+          +lib FlekSigningProbe FlekSigningProbe.c
+          +base64 < "$OUT/FlekSigningProbe.dylib" > "$OUT/FlekSigningProbe.b64"
+          +rm "$OUT/FlekSigningProbe.dylib"
+           ls -l "$OUT"
+          diff --git a/shims/tests/SteamAchievementsTest.cpp b/shims/tests/SteamAchievementsTest.cpp
+          new file mode 100644
+          index 0000000..dad905d
+          --- /dev/null
+          +++ b/shims/tests/SteamAchievementsTest.cpp
+          @@ -0,0 +1,76 @@
+          +// SPDX-License-Identifier: GPL-3.0-or-later
+          +#include "../MPSteamAchievements.hpp"
+          +#include <cassert>
+          +#include <fstream>
+          +#include <iostream>
+          +#include <sys/wait.h>
+          +
+          +extern "C" {
+          +void *SteamInternal_FindOrCreateUserInterface(int32_t,const char*);
+          +void SteamAPI_RegisterCallback(void*,int);
+          +void SteamAPI_UnregisterCallback(void*);
+          +void SteamAPI_RunCallbacks();
+          +}
+          +struct Mock : achievements::Callback {
+          +    int calls=0, payloadSize;
+          +    explicit Mock(int n): payloadSize(n) { flags=0; id=0; }
+          +    void run(void *p) override {
+          +        uint64_t game=0; memcpy(&game,p,8); assert(game==1086940);
+          +        ++calls;
+          +        if (id==1103) assert(std::string(static_cast<char*>(p)+9)=="ACTUAL_UNLOCK");
+          +    }
+          +    void runResult(void*,bool,uint64_t) override { assert(false); }
+          +    int size() override { return payloadSize; }
+          +};
+          +template<typename F> F fn(void *iface, int i) {
+          +    return reinterpret_cast<F>((*reinterpret_cast<void***>(iface))[i]);
+          +}
+          +using Get=bool(*)(void*,const char*,bool*);
+          +using Set=bool(*)(void*,const char*);
+          +using Store=bool(*)(void*);
+          +using GetTime=bool(*)(void*,const char*,bool*,uint32_t*);
+          +int main(int argc,char **argv) {
+          +    if (argc==2) { // second process, same account and persisted journal
+          +        void *v=SteamInternal_FindOrCreateUserInterface(1,"STEAMUSERSTATS_INTERFACE_VERSION013");
+          +        bool earned=false; uint32_t time=0;
+          +        assert(fn<GetTime>(v,8)(v,"ACTUAL_UNLOCK",&earned,&time) && earned && time);
+          +        assert(fn<Set>(v,6)(v,"ACTUAL_UNLOCK"));
+          +        assert(fn<Store>(v,9)(v));
+          +        return 0;
+          +    }
+          +    char base[]="/tmp/bg3-achievements-XXXXXX";
+          +    assert(mkdtemp(base));
+          +    std::string seed=std::string(base)+"/seed", journal=std::string(base)+"/journal";
+          +    { std::ofstream f(seed); f<<"K\tACTUAL_UNLOCK\t0\nK\tALREADY_EARNED\t0\nA\tALREADY_EARNED\t100\n"; }
+          +    setenv("MP_ACHIEVEMENT_SEED",seed.c_str(),1);
+          +    setenv("MP_ACHIEVEMENT_JOURNAL",journal.c_str(),1);
+          +    setenv("MP_ACHIEVEMENT_STEAM_ID","76561198000000000",1);
+          +    void *v=SteamInternal_FindOrCreateUserInterface(1,"STEAMUSERSTATS_INTERFACE_VERSION012");
+          +    Mock ready(20), saved(12), unlock(148);
+          +    SteamAPI_RegisterCallback(&ready,1101);
+          +    SteamAPI_RegisterCallback(&saved,1102);
+          +    SteamAPI_RegisterCallback(&unlock,1103);
+          +    assert(fn<Store>(v,0)(v)); SteamAPI_RunCallbacks(); assert(ready.calls==1);
+          +    bool earned=true;
+          +    assert(fn<Get>(v,6)(v,"ACTUAL_UNLOCK",&earned) && !earned);
+          +    assert(fn<Get>(v,6)(v,"ALREADY_EARNED",&earned) && earned);
+          +    assert(!fn<Set>(v,7)(v,"INVALID_NAME"));
+          +    assert(fn<Set>(v,7)(v,"ACTUAL_UNLOCK"));
+          +    SteamAPI_RunCallbacks(); assert(unlock.calls==0 && !std::ifstream(journal));
+          +    assert(fn<Store>(v,10)(v)); SteamAPI_RunCallbacks(); assert(saved.calls==1 && unlock.calls==1);
+          +    assert(fn<Set>(v,7)(v,"ACTUAL_UNLOCK")); assert(fn<Store>(v,10)(v)); SteamAPI_RunCallbacks(); assert(unlock.calls==1);
+          +    assert(!fn<Set>(v,8)(v,"ALREADY_EARNED")); // clear is not permitted for earned progress
+          +    void *v13=SteamInternal_FindOrCreateUserInterface(1,"STEAMUSERSTATS_INTERFACE_VERSION013");
+          +    assert(fn<Get>(v13,5)(v13,"ACTUAL_UNLOCK",&earned) && earned);
+          +    SteamAPI_UnregisterCallback(&ready); SteamAPI_UnregisterCallback(&saved); SteamAPI_UnregisterCallback(&unlock);
+          +    void *other=SteamInternal_FindOrCreateUserInterface(1,"STEAMUSERSTATS_INTERFACE_VERSION999");
+          +    assert(fn<Store>(other,0)(other)==false);
+          +    pid_t child=fork();
+          +    assert(child>=0);
+          +    if(child==0) { execl(argv[0],argv[0],"reload",(char*)nullptr); _exit(127); }
+          +    int status; assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
+          +    std::ifstream f(journal);
+          +    std::string line; assert(std::getline(f,line) && line.rfind("A\tACTUAL_UNLOCK\t",0)==0 && !std::getline(f,line));
+          +    unlink(seed.c_str()); unlink(journal.c_str()); rmdir(base);
+          +    std::cout<<"Achievement shim tests passed\n";
+          +}
+          diff --git a/vendor/playport/SteamClient/Sources/SteamClientKit/Service/SteamService.swift b/vendor/playport/SteamClient/Sources/SteamClientKit/Service/SteamService.swift
+          index 5f9692d..5a81a7d 100644
+          --- a/vendor/playport/SteamClient/Sources/SteamClientKit/Service/SteamService.swift
+          +++ b/vendor/playport/SteamClient/Sources/SteamClientKit/Service/SteamService.swift
+          @@ -503,6 +503,59 @@ public actor SteamService {
+           
+               // MARK: library
+           
+          +    /// A single-title license check does not require any PICS app metadata.
+          +    /// Keep the authenticated package grants separate from the full games cache.
+          +    public func ownsApp(_ appID: UInt32, refresh: Bool) async throws -> Bool {
+          +        try checkNotSuspended()
+          +        if !refresh, let cached = cachedAppOwnership(appID) { return cached }
+          +        if case .signedIn = state {} else { await restoreIfPossible() }
+          +        guard case let .signedIn(account) = state else { throw SteamError.notLoggedOn }
+          +        log.info("library", "Checking license grants for app \(appID)")
+          +        let licenses = try await backend.awaitLicenses(timeout: 20)
+          +        log.info("library", "Received \(licenses.count) licenses; resolving packages")
+          +        let ids = try await backend.ownedAppIDs(licenses: licenses)
+          +        guard case let .signedIn(current) = state,
+          +              current.accountTag == account.accountTag, current.steamIDTag == account.steamIDTag
+          +        else { throw SteamError.notLoggedOn }
+          +        let result = ids.contains(appID)
+          +        saveOwnership(OwnershipSnapshot(accountTag: account.accountTag, steamIDTag: account.steamIDTag, ids: ids))
+          +        log.info("library", "Resolved \(ids.count) licensed apps; app \(appID) owned: \(result); no PICS app records requested")
+          +        return result
+          +    }
+          +
+          +    /// Last authenticated package grants of this account, for offline play.
+          +    public func cachedAppOwnership(_ appID: UInt32) -> Bool? {
+          +        guard let account = state.account else { return nil }
+          +        let snapshot: OwnershipSnapshot?
+          +        if let url = ownershipURL {
+          +            snapshot = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(OwnershipSnapshot.self, from: $0) }
+          +        } else {
+          +            snapshot = memoryOwnership
+          +        }
+          +        guard let snapshot, snapshot.accountTag == account.accountTag,
+          +              snapshot.steamIDTag == account.steamIDTag else { return nil }
+          +        return snapshot.ids.contains(appID)
+          +    }
+          +
+          +    private struct OwnershipSnapshot: Codable {
+          +        var accountTag: String
+          +        var steamIDTag: String
+          +        var ids: [UInt32]
+          +    }
+          +
+          +    private var ownershipURL: URL? { stateDirectory?.appendingPathComponent("steam-owned-apps.json") }
+          +    private var memoryOwnership: OwnershipSnapshot?
+          +
+          +    private func saveOwnership(_ snapshot: OwnershipSnapshot) {
+          +        guard let url = ownershipURL else { memoryOwnership = snapshot; return }
+          +        do {
+          +            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+          +            try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+          +        } catch {
+          +            log.warn("library", "Couldn't cache license grants: \(error)")
+          +        }
+          +    }
+          +
+               /// The owned-games list as last cached for the current account, for an
+               /// instant first paint; nil when there is none, or when it was cached
+               /// before branches were read (so the version picker has them).
+          @@ -520,9 +573,13 @@ public actor SteamService {
+                   if !refresh, let cached = cachedGames() { return cached.games }
+                   if case .signedIn = state {} else { await restoreIfPossible() }
+                   guard case let .signedIn(account) = state else { throw SteamError.notLoggedOn }
+          +        log.info("library", "Waiting for Steam licenses")
+                   let licenses = try await backend.awaitLicenses(timeout: 20)
+          +        log.info("library", "Received \(licenses.count) licenses; resolving packages")
+                   let ids = try await backend.ownedAppIDs(licenses: licenses)
+          +        log.info("library", "Resolved \(ids.count) apps; requesting PICS records")
+                   let records = try await backend.appRecords(ids)
+          +        log.info("library", "Received \(records.count) PICS records")
+                   var infos: [SteamAppInfo] = []
+                   for id in ids {
+                       guard let kv = records[id] else { continue }
+          @@ -1173,6 +1230,8 @@ public actor SteamService {
+               /// The games list, the emulator's profiles and the kept stats: account data a sign-out removes.
+               private func clearGamesCache() {
+                   memoryGames = nil
+          +        memoryOwnership = nil
+          +        if let url = ownershipURL { try? FileManager.default.removeItem(at: url) }
+                   memoryProfiles = nil
+                   memoryStats = [:]
+                   memoryCloud = [:]
+          diff --git a/vendor/playport/SteamClient/Sources/SteamClientKit/Service/UserStats.swift b/vendor/playport/SteamClient/Sources/SteamClientKit/Service/UserStats.swift
+          index 31c8852..9549cc5 100644
+          --- a/vendor/playport/SteamClient/Sources/SteamClientKit/Service/UserStats.swift
+          +++ b/vendor/playport/SteamClient/Sources/SteamClientKit/Service/UserStats.swift
+          @@ -31,6 +31,8 @@ public struct StatsSchema: Codable, Sendable, Equatable {
+                   public var displayName: [String: String]
+                   public var description: [String: String]
+                   public var hidden: Bool
+          +        /// Steam schema icon, when present. Optional for older cached snapshots.
+          +        public var icon: String? = nil
+           
+                   public func text(_ field: [String: String], language: String = "english") -> String {
+                       field[language] ?? field["english"] ?? field.values.sorted().first ?? name
+          @@ -64,7 +66,7 @@ public struct StatsSchema: Codable, Sendable, Equatable {
+                               achievements.append(Achievement(
+                                   name: name, statID: id, bit: bit,
+                                   displayName: languages(display?["name"]), description: languages(display?["desc"]),
+          -                        hidden: display?["hidden"]?.value == "1"))
+          +                        hidden: display?["hidden"]?.value == "1", icon: display?["icon"]?.value))
+                           }
+                       default:
+                           continue
+          diff --git a/vendor/playport/SteamClient/Tests/SteamClientKitTests/ServiceTests.swift b/vendor/playport/SteamClient/Tests/SteamClientKitTests/ServiceTests.swift
+          index 9393a8a..99e6817 100644
+          --- a/vendor/playport/SteamClient/Tests/SteamClientKitTests/ServiceTests.swift
+          +++ b/vendor/playport/SteamClient/Tests/SteamClientKitTests/ServiceTests.swift
+          @@ -732,6 +732,29 @@ final class LibraryServiceTests: XCTestCase {
+                   return s
+               }
+           
+          +    func testSingleAppOwnershipDoesNotRequestPICSAndCachesByAccount() async throws {
+          +        let b = FakeBackend()
+          +        await b.set(library: [7, 22460, 1086940], [:])
+          +        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("svc-ownership-\(UUID().uuidString)")
+          +        defer { try? FileManager.default.removeItem(at: dir) }
+          +        let s = await signedIn(b, dir: dir)
+          +        let owned = try await s.ownsApp(1086940, refresh: true)
+          +        XCTAssertTrue(owned)
+          +        let notOwned = try await s.ownsApp(12345, refresh: false)
+          +        XCTAssertFalse(notOwned)
+          +        let recordCalls = await b.count("records")
+          +        XCTAssertEqual(recordCalls, 0, "unrelated PICS records must never be fetched")
+          +        let restored = await signedIn(b, dir: dir)
+          +        let cached = await restored.cachedAppOwnership(1086940)
+          +        XCTAssertEqual(cached, true)
+          +        await b.set(restore: .success(AccountSummary(accountTag: "acct#ffff", steamIDTag: "sid#ffff", anonymous: false, cellID: 1, heartbeatSeconds: 9)))
+          +        let other = await signedIn(b, dir: dir)
+          +        let otherCache = await other.cachedAppOwnership(1086940)
+          +        XCTAssertNil(otherCache)
+          +        _ = try await other.signOut()
+          +        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appendingPathComponent("steam-owned-apps.json").path))
+          +    }
+          +
+               func testOwnedGamesAndCache() async throws {
+                   let b = FakeBackend()
+                   await b.set(library: [367520, 10, 20, 50, 60, 70], [
+          FLEKDECK_PATCH
+          git apply --check /tmp/bg3-flekdeck.patch
+          git apply /tmp/bg3-flekdeck.patch
+          git diff --check
+      - name: Check toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          if ! command -v xcodegen; then brew install xcodegen; fi
+      - name: Test achievement shim
+        run: |
+          xcrun clang++ -std=c++17 -Wall -O2 shims/MPSteam.cpp shims/tests/SteamAchievementsTest.cpp -o /tmp/bg3-achievements-test
+          /tmp/bg3-achievements-test
+      - name: Test host signature parser
+        run: swift test --package-path kit --filter HostSignedMachOTests
+      - name: Test Steam stats and targeted ownership check
+        run: swift test --package-path vendor/playport/SteamClient --filter 'UserStatsTests|StatsServiceTests|testSingleAppOwnershipDoesNotRequestPICSAndCachesByAccount'
+      - name: Build FlekDeck preview IPA
+        run: sh tools/make_ipa.sh
+      - name: Verify IPA, probe, identifier, and entitlement
+        run: |
+          test -s build/BG3iOS.ipa
+          unzip -tq build/BG3iOS.ipa
+          TEMP=$(mktemp -d)
+          unzip -q build/BG3iOS.ipa -d "$TEMP"
+          APP="$TEMP/Payload/MacportLab.app"
+          codesign -d --entitlements :- "$APP" > "$TEMP/entitlements.plist"
+          /usr/libexec/PlistBuddy -c 'Print :com.apple.developer.kernel.increased-memory-limit' "$TEMP/entitlements.plist" | grep -x true
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist" | grep -x com.redpax.macportlab
+          test -s "$APP/shims/FlekSigningProbe.b64"
+          test ! -e "$APP/shims/FlekSigningProbe.dylib"
+          base64 -D -i "$APP/shims/FlekSigningProbe.b64" -o "$TEMP/FlekSigningProbe.dylib"
+          xcrun nm -gU "$TEMP/FlekSigningProbe.dylib" | grep bg3_flek_signing_probe
+          strings "$APP/MacportLab" > "$TEMP/launcher.strings"
+          grep -F 'com.redpax.macport.steam.recovery1' "$TEMP/launcher.strings"
+          grep -F 'ACHIEVEMENT UNLOCKED' "$TEMP/launcher.strings"
+          grep -F 'FlekDeck Signing' "$TEMP/launcher.strings"
+          mv build/BG3iOS.ipa build/BG3iOS-FlekDeck-Preview.ipa
+          shasum -a 256 build/BG3iOS-FlekDeck-Preview.ipa
+      - name: Upload FlekDeck preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: BG3iOS-FlekDeck-Preview-IPA
+          path: build/BG3iOS-FlekDeck-Preview.ipa
+          if-no-files-found: error
+          retention-days: 7
